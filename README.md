@@ -1,28 +1,80 @@
 # `fastmd`
 
-**The fastest, streaming-first, AI-era Markdown engine — written from scratch in Rust with zero external runtime dependencies and native bindings across Rust, TypeScript/JS, Python, C, PHP, and Go.**
+**A streaming-first, AI-era Markdown engine — written from scratch in Rust with zero external core dependencies, incremental DOM/TUI patching, and polyglot bindings.**
 
-[![Spec](https://img.shields.io/badge/CommonMark%200.31.2-652%2F652%20(100%25)-brightgreen)](#conformance)
-[![GFM](https://img.shields.io/badge/GFM%200.29-24%2F24%20(100%25)-brightgreen)](#conformance)
-[![Streaming](https://img.shields.io/badge/Streaming%20Equivalence-2704%2F2704%20(100%25)-brightgreen)](#conformance)
+[![CommonMark 0.31.2](https://img.shields.io/badge/CommonMark%200.31.2-652%2F652%20(100%25)-brightgreen)](#verification)
+[![GFM 0.29](https://img.shields.io/badge/GFM%200.29-24%2F24%20(100%25)-brightgreen)](#verification)
+[![Streaming Equivalence](https://img.shields.io/badge/Streaming%20Equivalence-2704%2F2704%20(100%25)-brightgreen)](#streaming-semantics-eventual-equivalence-vs-provisional-frames)
 [![License](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
 ---
 
 ## Why `fastmd`?
 
-Traditional Markdown parsers (`pulldown-cmark`, `comrak`, `marked`, `markdown-it`, `goldmark`) assume a static document. Streaming LLM tokens at 50–200 chunks/sec turns naive UIs into **$O(N^2)$** re-parsing, re-highlighting, and full DOM/TUI redraws.
+Traditional Markdown parsers (`pulldown-cmark`, `comrak`, `marked`, `markdown-it`, `goldmark`) assume a static, complete document. When LLM clients stream tokens at 50–200 chunks/sec, naive UIs fall into **$O(N^2)$** full-document re-parsing, re-highlighting, and DOM/TUI redraws—plus fragile regex "auto-closers" to stop mid-stream syntax from flickering.
 
-`fastmd` solves this from first principles:
-- **True incremental streaming ($O(\Delta)$ per chunk, $O(N)$ total):** Sealed blocks above the fold take **0 CPU cycles**; open code blocks stream line-by-line ($O(\text{line})$) and open tables stream row-by-row ($O(\text{row})$).
-- **100% CommonMark 0.31.2 + GFM 0.29 conformance:** Including `StreamingPolicy::StrictEventual` reverse-dependency back-patching so `stream(any_byte_split(doc)) == parse_static(doc)` bit-for-bit.
-- **Zero-flicker `ProvisionalMode::SmartHeal`:** Speculatively closes open `**bold`, `` `code ``, `$math`, fences, and hides partial link/image URLs mid-stream (`[Docs](https://exa`) without flickering raw delimiters or requesting truncated image URLs.
-- **AI-Era Extensions & Security:** Currency-safe `$`/`$$` and `\(`/`\[` math (+ optional `TeX → MathML` & `TeX → Unicode`), GitHub Alerts, footnotes, `<thinking>`/`<artifact>` semantic XML blocks (preserved safely under `StrictAi` while raw `<script>`/`javascript:` is neutralized), fence metadata/Mermaid hooks, inline citations, and anti-exfiltration `ImagePolicy` (`BlockExternal`, `Allowlist`, `Proxy`).
-- **Built-in 505 MB/s line-stateful highlighter (`fastmd-highlight`):** Zero-alloc `u64` `HighlightState` across 28 languages + generic fallback.
+`fastmd` treats **incremental streaming** as the core primitive: sealed blocks above the fold take **0 CPU cycles**, open code blocks stream line-by-line ($O(\text{line})$), open tables stream row-by-row ($O(\text{row})$), and polyglot callers cross FFI/WASM once per chunk via a single flat binary patch buffer (`FMD1`).
+
+### Show, Don't Tell: Real `FMD1` Streaming Patch Trace
+
+Streaming `"See [Docs](https://fastmd.dev) and **fast**:\n\n```rust\nfn main() {}\n```\n"` in 18-byte chunks through `HtmlSession` (`Preset::Ai`, `ProvisionalMode::SmartHeal`):
+
+```text
+Chunk 1: "See [Docs](https:/"
+  -> AppendBlock(prov=true):
+     <p ...>See <span class="fastmd-link-provisional" data-fmd-provisional="true">Docs</span></p>
+     // Partial URL hidden; no flicker and no truncated image fetches.
+
+Chunk 2: "/fastmd.dev) and **"
+  -> ReplaceBlock(prov=true):
+     <p ...>See <a href="https://fastmd.dev">Docs</a> and </p>
+     // Link locks in; bare dangling "**" suppressed until the next word arrives.
+
+Chunk 3: "fast**:\n\n```rust\n"
+  -> AppendBlock(id=1, prov=false):
+     <p data-fmd-id="1">See <a href="https://fastmd.dev">Docs</a> and <strong>fast</strong>:</p>
+  -> AppendBlock(id=2, prov=true):
+     <pre data-fmd-id="2"><code class="language-rust"></code></pre>
+
+Chunk 4: "fn main() {}\n```\n"
+  -> AppendBlockContent(id=2, slot=CodeBody):
+     <span class="fmd-kw">fn</span> <span class="fmd-fn">main</span><span class="fmd-pu">()</span> <span class="fmd-pu">{}</span>\n
+  -> SealBlock(id=2)
+     // Block 1 is never re-parsed or repainted; Block 2 appends O(line) highlighted spans.
+```
+
+---
+
+## Streaming Semantics: Eventual Equivalence vs. Provisional Frames
+
+`fastmd` intentionally separates **live mid-stream UX** from **finalized spec conformance**:
+
+- **Live provisional frames (`ProvisionalMode::SmartHeal`, default for `Preset::Ai`):** While a block is open at the streaming frontier, `SmartHeal` speculatively heals unclosed emphasis/code/math/fences and suppresses partial link/image URLs, tagging emitted ops with `provisional = true` (`data-fmd-provisional="true"`). Opt out with `ProvisionalMode::StrictRaw` to emit strict literal CommonMark on every byte boundary.
+- **Eventual equivalence (`StreamingPolicy::StrictEventual`):** Once blocks seal and `finish()` runs, `SmartHeal` turns off and lightweight reverse dependencies (`RefIndex`) emit surgical `ReplaceBlock` back-patches for retroactive CommonMark constructs (late `[ref]: /url` definitions, `[^fn]:` footnotes, tight-to-loose list transitions, setext/table line-2 upgrades).
+- **What happens if a stream aborts mid-token?** Calling `finish()` on a truncated stream (e.g. a dropped SSE connection after `"See [Docs](https:/"`) disables provisional healing and settles the partial input into the exact CommonMark/GFM result for those bytes (`<p>See [Docs](https:/</p>`), preserving `apply_patches(stream(any_split(D)).finish()) == parse_static(D)` unconditionally.
+- **Linear CLI pipes (`StreamingPolicy::AppendOnly`):** Available when back-patching already-flushed scrollback is undesirable (e.g., streaming straight to `stdout`).
+
+---
+
+## Key Capabilities
+
+- **100% CommonMark 0.31.2 + GFM 0.29:** All 652 CommonMark + 24 official GFM extension examples pass statically and across 1-, 3-, 7-byte, and irregular chunk splits (`2,704/2,704`), with guaranteed $O(N)$ anti-DoS bounds.
+- **AI-Era Extensions & Security (`StrictAi` default):** Currency-safe `$`/`$$` and `\(`/`\[` math (+ optional `TeX → MathML` & `TeX → Unicode`), GitHub Alerts, footnotes, `<thinking>`/`<artifact>` semantic XML blocks (preserved structurally under `StrictAi` while raw `<script>`/`javascript:` is neutralized), fence metadata/Mermaid hooks, inline citations, and anti-exfiltration `ImagePolicy` (`BlockExternal`, `Allowlist`, `Proxy`).
+- **Built-in 505 MB/s line-stateful highlighter (`fastmd-highlight`):** Zero-alloc bit-packed `u64` `HighlightState` across 28 languages + generic fallback + pluggable `Highlighter` trait.
 - **Dual-mode Terminal/TUI engine (`fastmd-term`):** Block-cached `StyledLine` diffs (`TermDocument`) + delta-encoded SGR ANSI (`TrueColor`/`256`/`16`/`Mono`, box-drawing tables, OSC-8 links).
-- **Zero-copy `FMD1` binary wire protocol (`fastmd-wire`):** One flat buffer across FFI/WASM per chunk — no JSON or per-node GC churn.
+- **Zero-copy `FMD1` binary wire protocol (`fastmd-wire`):** Single flat little-endian buffer across FFI/WASM per chunk — zero JSON or per-node GC churn.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the complete specification.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specification.
+
+---
+
+## Maturity & Support Tiers
+
+| Tier | Components | Current Status |
+| :--- | :--- | :--- |
+| **Tier 1 — Core (Verified & Tested)** | `fastmd-core`, `fastmd-highlight`, `fastmd-html`, `fastmd-wire`, `fastmd-term`, `fastmd-math`, `fastmd-ffi`, `fastmd-cli`, `bindings/c` | Zero external core deps; `no_std + alloc` verified; 100% CommonMark 0.31.2 + GFM 0.29 + 2,704 streaming equivalence tests; C11 verified under GCC 15 & Clang 20 (`-Wall -Wextra -Werror`). |
+| **Tier 2 — Verified Bindings** | `bindings/go` (CGO + `CGO_ENABLED=0`), `bindings/python` (`ctypes`/`FMD1`), `bindings/ts` (`@fastmd/wire`, `@fastmd/dom`), `crates/fastmd-wasm` (Rust ABI) | Tested live against native `libfastmd_ffi` / `FMD1` streams on Go, Python 3.13, and Node.js v24; `fastmd-wasm` slim & full Rust builds verified. |
+| **Tier 3 — Experimental / CI Packaging** | `bindings/python` (PyO3/maturin wheel), `bindings/ts` (`@fastmd/wasm` `.wasm` artifact, `@fastmd/native` NAPI-RS, `@fastmd/react`), `bindings/php` (`ext-php-rs` + Composer `FFI`), Go `wazero` embedded `.wasm` | Source complete and aligned to `FMD1` / C ABI v1; pending release CI matrix (`wasm32-unknown-unknown`, `maturin`, NAPI prebuilds, PHP 8.2 CI runner). |
 
 ---
 
@@ -64,7 +116,7 @@ bindings/
 
 ---
 
-## Quick Verification Across All Languages
+## Verification
 
 ```bash
 # 1. Rust conformance (652 CommonMark + 24 GFM + 2,704 streaming equivalence + AI/security + unit tests)
