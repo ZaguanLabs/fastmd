@@ -1,0 +1,11 @@
+{
+  "name": "@fastmd/monorepo",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "node --test test/e2e.test.ts"
+  }
+}

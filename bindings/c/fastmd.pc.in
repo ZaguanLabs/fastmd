@@ -1,0 +1,10 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: fastmd
+Description: Streaming-first, CommonMark 0.31.2 + GFM compliant, AI-era Markdown engine
+Version: 0.1.0
+Libs: -L${libdir} -lfastmd_ffi
+Cflags: -I${includedir}

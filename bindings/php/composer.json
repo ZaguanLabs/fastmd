@@ -1,0 +1,17 @@
+{
+  "name": "zaguan/fastmd",
+  "description": "Streaming-first, CommonMark 0.31.2 + GFM compliant, AI-era Markdown engine for PHP (ext-php-rs + FFI)",
+  "type": "library",
+  "license": "MIT",
+  "require": {
+    "php": ">=8.2"
+  },
+  "suggest": {
+    "ext-ffi": "Required when using the pure-PHP FFI fallback without the native ext-fastmd extension"
+  },
+  "autoload": {
+    "psr-4": {
+      "Zaguan\\FastMd\\": "src/"
+    }
+  }
+}

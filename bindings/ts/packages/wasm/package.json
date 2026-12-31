@@ -1,0 +1,15 @@
+{
+  "name": "@fastmd/wasm",
+  "version": "0.1.0",
+  "description": "Zero-copy WebAssembly bindings (slim and full) for fastmd",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts",
+    "./slim": "./src/index.ts",
+    "./full": "./src/index.ts"
+  },
+  "dependencies": {
+    "@fastmd/wire": "workspace:*"
+  }
+}

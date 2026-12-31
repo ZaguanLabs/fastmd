@@ -1,0 +1,21 @@
+[package]
+name = "fastmd-napi"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "NAPI-RS native Node/Bun/Deno bindings for fastmd"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+fastmd-core = { path = "../../../../crates/fastmd-core", features = ["std"] }
+fastmd-highlight = { path = "../../../../crates/fastmd-highlight", features = ["std", "langs-all"] }
+fastmd-html = { path = "../../../../crates/fastmd-html", features = ["std", "highlight", "math"] }
+fastmd-term = { path = "../../../../crates/fastmd-term" }
+fastmd-wire = { path = "../../../../crates/fastmd-wire", features = ["std"] }
+napi = { version = "2", default-features = false, features = ["napi8"] }
+napi-derive = "2"
+
+[build-dependencies]
+napi-build = "2"

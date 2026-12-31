@@ -1,0 +1,111 @@
+/*
+ * fastmd C ABI Header (ABI v1)
+ * Streaming-first, CommonMark 0.31.2 + GFM compliant, AI-era Markdown engine.
+ * MIT License — Copyright (c) 2026 ZaguanAI
+ */
+
+#ifndef FASTMD_H
+#define FASTMD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define FASTMD_ABI_VERSION 1u
+
+/* Presets */
+#define FMD_PRESET_COMMONMARK 0u
+#define FMD_PRESET_GFM        1u
+#define FMD_PRESET_AI         2u
+
+/* Security Profiles */
+#define FMD_SECURITY_STRICT_AI      0u
+#define FMD_SECURITY_STANDARD_SAFE  1u
+#define FMD_SECURITY_UNSAFE_RAW     2u
+#define FMD_SECURITY_PRESET_DEFAULT 255u
+
+/* FMD1 Wire Op Kinds */
+#define FMD_OP_APPEND_BLOCK         0u
+#define FMD_OP_REPLACE_BLOCK        1u
+#define FMD_OP_APPEND_BLOCK_CONTENT 2u
+#define FMD_OP_REPLACE_BLOCK_TAIL   3u
+#define FMD_OP_REMOVE_BLOCK         4u
+#define FMD_OP_SEAL_BLOCK           5u
+
+/* FMD1 Patch Slots */
+#define FMD_SLOT_NONE          0u
+#define FMD_SLOT_CODE_BODY     1u
+#define FMD_SLOT_TABLE_BODY    2u
+#define FMD_SLOT_LIST_ITEMS    3u
+#define FMD_SLOT_SEMANTIC_BODY 4u
+
+/* FMD1 Wire Header (16 bytes, little-endian) */
+typedef struct FmdWireHeader {
+    uint8_t  magic[4];       /* "FMD1" */
+    uint16_t version;        /* 1 */
+    uint16_t flags;
+    uint32_t op_count;
+    uint32_t payload_offset;
+} FmdWireHeader;
+
+/* FMD1 Wire Patch Op (24 bytes, little-endian) */
+typedef struct FmdWireOp {
+    uint8_t  op_kind;
+    uint8_t  slot;
+    uint8_t  block_kind;
+    uint8_t  op_flags;       /* bit 0: provisional */
+    uint32_t block_id;
+    uint32_t payload_offset;
+    uint32_t payload_len;
+    uint64_t meta;
+} FmdWireOp;
+
+/* Opaque incremental HTML streaming session handle. */
+typedef struct FmdHtmlSession FmdHtmlSession;
+
+/* Borrowed read-only byte slice pointing into session's internal scratch buffer
+ * (valid until the next push/finish/free call on the same session). */
+typedef struct FmdSlice {
+    const uint8_t *ptr;
+    size_t         len;
+} FmdSlice;
+
+/* Owned byte buffer returned by one-shot render functions (free with fmd_buffer_free). */
+typedef struct FmdOwnedBuffer {
+    uint8_t *ptr;
+    size_t   len;
+    size_t   cap;
+} FmdOwnedBuffer;
+
+/* Return the compiled ABI version (FASTMD_ABI_VERSION). */
+uint32_t fmd_abi_version(void);
+
+/* Create a new incremental HTML streaming session. */
+FmdHtmlSession *fmd_html_session_new(uint8_t preset, uint8_t security, uint8_t highlight);
+
+/* Push UTF-8 chunk bytes into the session; returns borrowed FMD1 binary wire slice. */
+FmdSlice fmd_html_session_push(FmdHtmlSession *sess, const uint8_t *ptr, size_t len);
+
+/* Finalize the session; returns final borrowed FMD1 binary wire slice. */
+FmdSlice fmd_html_session_finish(FmdHtmlSession *sess);
+
+/* Free a session created by fmd_html_session_new. */
+void fmd_html_session_free(FmdHtmlSession *sess);
+
+/* One-shot Markdown -> HTML rendering (free result with fmd_buffer_free). */
+FmdOwnedBuffer fmd_render_html(const uint8_t *ptr, size_t len, uint8_t preset, uint8_t security);
+
+/* One-shot Markdown -> ANSI terminal rendering (free result with fmd_buffer_free). */
+FmdOwnedBuffer fmd_render_ansi(const uint8_t *ptr, size_t len, uint32_t width);
+
+/* Free an owned buffer returned by fmd_render_html or fmd_render_ansi. */
+void fmd_buffer_free(FmdOwnedBuffer buf);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FASTMD_H */

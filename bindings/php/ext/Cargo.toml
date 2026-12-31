@@ -1,0 +1,18 @@
+[package]
+name = "fastmd-php-ext"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Native PHP Zend extension (ext-php-rs) for fastmd"
+
+[lib]
+name = "fastmd"
+crate-type = ["cdylib"]
+
+[dependencies]
+ext-php-rs = "0.13"
+fastmd-core = { path = "../../../crates/fastmd-core", features = ["std"] }
+fastmd-highlight = { path = "../../../crates/fastmd-highlight", features = ["std", "langs-all"] }
+fastmd-html = { path = "../../../crates/fastmd-html", features = ["std", "highlight", "math"] }
+fastmd-term = { path = "../../../crates/fastmd-term" }
+fastmd-wire = { path = "../../../crates/fastmd-wire", features = ["std"] }

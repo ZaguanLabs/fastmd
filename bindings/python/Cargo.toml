@@ -1,0 +1,18 @@
+[package]
+name = "fastmd-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "PyO3/maturin ABI3 Python bindings for fastmd"
+
+[lib]
+name = "_fastmd_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+fastmd-core = { path = "../../crates/fastmd-core", features = ["std"] }
+fastmd-highlight = { path = "../../crates/fastmd-highlight", features = ["std", "langs-all"] }
+fastmd-html = { path = "../../crates/fastmd-html", features = ["std", "highlight", "math"] }
+fastmd-term = { path = "../../crates/fastmd-term" }
+fastmd-wire = { path = "../../crates/fastmd-wire", features = ["std"] }
+pyo3 = { version = "0.23", features = ["abi3-py39"] }

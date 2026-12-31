@@ -1,0 +1,13 @@
+{
+  "name": "@fastmd/dom",
+  "version": "0.1.0",
+  "description": "Sub-2KB zero-dependency incremental DOM patch applier for fastmd FMD1 streams",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "@fastmd/wire": "workspace:*"
+  }
+}

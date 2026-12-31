@@ -1,0 +1,17 @@
+{
+  "name": "@fastmd/react",
+  "version": "0.1.0",
+  "description": "Zero-VDOM-diff streaming React component and hook for fastmd",
+  "type": "module",
+  "license": "MIT",
+  "exports": {
+    ".": "./src/index.tsx"
+  },
+  "peerDependencies": {
+    "react": ">=18.0.0"
+  },
+  "dependencies": {
+    "@fastmd/dom": "workspace:*",
+    "@fastmd/wasm": "workspace:*"
+  }
+}
