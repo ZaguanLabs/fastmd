@@ -1,15 +1,23 @@
-//! C ABI bindings for `fastmd` (Phase 3 foundation, usable directly from C/C++/Go/PHP/Zig/Swift).
+//! C ABI bindings for `fastmd` (ABI v1 + backward-compatible `*_ex` flag API).
 //!
 //! All streaming calls return a zero-copy `FmdSlice` pointing into the session's owned
 //! `fastmd-wire` (`FMD1`) scratch buffer (valid until the next `push`, `finish`, or `free`).
 
-use fastmd_core::{Extensions, Options, Preset, SecurityProfile};
-use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html};
+use fastmd_core::{Extensions, ImagePolicy, Options, Preset, SecurityProfile};
+use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html_with_options};
 use fastmd_term::{TermTheme, render_to_ansi};
 use fastmd_wire::encode_html_batch;
 use std::slice;
 
 pub const FASTMD_ABI_VERSION: u32 = 1;
+
+pub const FMD_FLAG_HIGHLIGHT: u32 = 1 << 0;
+pub const FMD_FLAG_MATHML: u32 = 1 << 1;
+pub const FMD_FLAG_SOFT_BREAK_BR: u32 = 1 << 2;
+pub const FMD_FLAG_HEADING_IDS: u32 = 1 << 3;
+pub const FMD_FLAG_BLOCK_EXTERNAL_IMAGES: u32 = 1 << 4;
+pub const FMD_FLAG_EXTERNAL_LINK_REL: u32 = 1 << 5;
+pub const FMD_FLAG_NO_BLOCK_IDS: u32 = 1 << 6;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -30,19 +38,33 @@ pub struct FmdHtmlSession {
     wire_buf: Vec<u8>,
 }
 
-fn build_options(preset: u8, security: u8) -> Options {
+fn build_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOptions) {
     let mut opts = match preset {
         0 => Options::from_preset(Preset::CommonMark),
         1 => Options::from_preset(Preset::Gfm),
         _ => Options::from_preset(Preset::Ai),
     };
+    if preset == 1 {
+        opts.extensions = Extensions::GFM;
+    }
     opts.security = match security {
         0 => SecurityProfile::StrictAi,
         1 => SecurityProfile::StandardSafe,
         2 => SecurityProfile::UnsafeRaw,
         _ => opts.security,
     };
-    opts
+    if (flags & FMD_FLAG_BLOCK_EXTERNAL_IMAGES) != 0 {
+        opts.image_policy = ImagePolicy::BlockExternal;
+    }
+    let html_opts = HtmlRenderOptions {
+        emit_block_ids: (flags & FMD_FLAG_NO_BLOCK_IDS) == 0,
+        highlight_code: (flags & FMD_FLAG_HIGHLIGHT) != 0,
+        render_mathml: (flags & FMD_FLAG_MATHML) != 0,
+        external_link_rel: (flags & FMD_FLAG_EXTERNAL_LINK_REL) != 0,
+        soft_break_as_br: (flags & FMD_FLAG_SOFT_BREAK_BR) != 0,
+        heading_ids: (flags & FMD_FLAG_HEADING_IDS) != 0,
+    };
+    (opts, html_opts)
 }
 
 #[unsafe(no_mangle)]
@@ -50,22 +72,27 @@ pub extern "C" fn fmd_abi_version() -> u32 {
     FASTMD_ABI_VERSION
 }
 
-/// Create a new incremental HTML streaming session.
-/// `preset`: 0 = CommonMark, 1 = GFM, 2 = AI.
-/// `security`: 0 = StrictAi, 1 = StandardSafe, 2 = UnsafeRaw, 255 = preset default.
-/// `highlight`: non-zero enables built-in line-stateful syntax highlighting.
+/// Create a new incremental HTML streaming session (ABI v1 compatible).
 #[unsafe(no_mangle)]
 pub extern "C" fn fmd_html_session_new(
     preset: u8,
     security: u8,
     highlight: u8,
 ) -> *mut FmdHtmlSession {
-    let opts = build_options(preset, security);
-    let mut html_opts = HtmlRenderOptions::default();
-    html_opts.emit_block_ids = true;
-    html_opts.highlight_code = highlight != 0;
+    let flags = if highlight != 0 { FMD_FLAG_HIGHLIGHT } else { 0 };
+    fmd_html_session_new_ex(preset, security, flags)
+}
+
+/// Create a new incremental HTML streaming session with full `FMD_FLAG_*` bitflags.
+#[unsafe(no_mangle)]
+pub extern "C" fn fmd_html_session_new_ex(
+    preset: u8,
+    security: u8,
+    flags: u32,
+) -> *mut FmdHtmlSession {
+    let (opts, html_opts) = build_options(preset, security, flags);
     let mut session = HtmlSession::with_html_options(opts, html_opts);
-    if highlight != 0 {
+    if (flags & FMD_FLAG_HIGHLIGHT) != 0 {
         session = session.with_highlighter(Box::new(fastmd_highlight::DefaultHighlighter::new()));
     }
     Box::into_raw(Box::new(FmdHtmlSession {
@@ -77,7 +104,7 @@ pub extern "C" fn fmd_html_session_new(
 /// Push raw UTF-8 chunk bytes into the session; returns a borrowed `FMD1` binary wire slice.
 ///
 /// # Safety
-/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new`.
+/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new*`.
 /// If `len > 0`, `ptr` must be valid for reads of `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmd_html_session_push(
@@ -105,7 +132,7 @@ pub unsafe extern "C" fn fmd_html_session_push(
 /// Finalize the streaming session and return the final `FMD1` binary wire slice.
 ///
 /// # Safety
-/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new`.
+/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new*`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmd_html_session_finish(sess: *mut FmdHtmlSession) -> FmdSlice {
     if sess.is_null() {
@@ -120,10 +147,10 @@ pub unsafe extern "C" fn fmd_html_session_finish(sess: *mut FmdHtmlSession) -> F
     }
 }
 
-/// Free a session created by `fmd_html_session_new`.
+/// Free a session created by `fmd_html_session_new*`.
 ///
 /// # Safety
-/// `sess` must be null or a valid pointer returned by `fmd_html_session_new` (called at most once).
+/// `sess` must be null or a valid pointer returned by `fmd_html_session_new*` (called at most once).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fmd_html_session_free(sess: *mut FmdHtmlSession) {
     if !sess.is_null() {
@@ -146,17 +173,27 @@ pub unsafe extern "C" fn fmd_render_html(
     preset: u8,
     security: u8,
 ) -> FmdOwnedBuffer {
+    unsafe { fmd_render_html_ex(ptr, len, preset, security, FMD_FLAG_NO_BLOCK_IDS) }
+}
+
+/// One-shot Markdown -> HTML render with full `FMD_FLAG_*` bitflags (free with `fmd_buffer_free`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fmd_render_html_ex(
+    ptr: *const u8,
+    len: usize,
+    preset: u8,
+    security: u8,
+    flags: u32,
+) -> FmdOwnedBuffer {
     let input = if ptr.is_null() || len == 0 {
         ""
     } else {
         let bytes = unsafe { slice::from_raw_parts(ptr, len) };
         std::str::from_utf8(bytes).unwrap_or("")
     };
-    let mut opts = build_options(preset, security);
-    if preset == 1 {
-        opts.extensions = Extensions::GFM;
-    }
-    let mut out = render_to_html(input, &opts).into_bytes();
+    let (opts, mut html_opts) = build_options(preset, security, flags);
+    html_opts.emit_block_ids = false;
+    let mut out = render_to_html_with_options(input, &opts, &html_opts).into_bytes();
     let buf = FmdOwnedBuffer {
         ptr: out.as_mut_ptr(),
         len: out.len(),

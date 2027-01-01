@@ -109,6 +109,10 @@ pub struct HtmlRenderOptions {
     pub render_mathml: bool,
     /// Add `rel="noopener noreferrer"` on external links in `StrictAi` profile.
     pub external_link_rel: bool,
+    /// Render single soft line breaks (`\n`) as `<br />\n` (chat mode) instead of CommonMark reflow.
+    pub soft_break_as_br: bool,
+    /// Auto-generate deduplicated GitHub-style `id="..."` anchor attributes on headings (`h1`..`h6`).
+    pub heading_ids: bool,
 }
 
 impl Default for HtmlRenderOptions {
@@ -118,7 +122,72 @@ impl Default for HtmlRenderOptions {
             highlight_code: false,
             render_mathml: false,
             external_link_rel: false,
+            soft_break_as_br: false,
+            heading_ids: false,
         }
+    }
+}
+
+/// Deterministic GitHub-style heading slug tracker with per-`BlockId` stability across streaming updates.
+#[derive(Clone, Debug, Default)]
+pub struct HeadingSlugger {
+    by_block: BTreeMap<BlockId, (String, String)>, // BlockId -> (base_slug, assigned_slug)
+}
+
+impl HeadingSlugger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn remove(&mut self, id: BlockId) {
+        self.by_block.remove(&id);
+    }
+
+    /// Assign or return the deduplicated slug for `block_id` given its plain heading text.
+    /// In static mode pass unique sequential `BlockId`s; in streaming mode pass the block's stable `BlockId`.
+    pub fn slug_for(&mut self, block_id: BlockId, heading_plain_text: &str) -> String {
+        let base = github_slug(heading_plain_text);
+        if let Some((prev_base, prev_assigned)) = self.by_block.get(&block_id) {
+            if prev_base == &base {
+                return prev_assigned.clone();
+            }
+        }
+        // Remove previous entry for this block_id before checking collisions
+        self.by_block.remove(&block_id);
+        let mut candidate = base.clone();
+        let mut suffix = 1u32;
+        while self
+            .by_block
+            .values()
+            .any(|(_, assigned)| assigned == &candidate)
+        {
+            candidate = format!("{base}-{suffix}");
+            suffix += 1;
+        }
+        self.by_block
+            .insert(block_id, (base, candidate.clone()));
+        candidate
+    }
+}
+
+/// Convert heading plain text into a GitHub-style anchor slug.
+pub fn github_slug(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.trim().chars() {
+        if ch == ' ' || ch == '-' {
+            out.push('-');
+        } else if ch == '_' {
+            out.push('_');
+        } else if ch.is_alphanumeric() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    if out.is_empty() {
+        String::from("section")
+    } else {
+        out
     }
 }
 
@@ -151,6 +220,7 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
     let options = &engine.options;
     let refs = &mut engine.refs;
     let footnote_defs = &engine.footnote_defs;
+    let mut slugger = HeadingSlugger::new();
     for &blk_idx in &blocks[0].children {
         render_block_ref(
             blocks,
@@ -162,6 +232,7 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
             false,
             false,
             html_opts,
+            &mut slugger,
             out,
         );
     }
@@ -193,6 +264,8 @@ pub struct HtmlSession {
     tracked: BTreeMap<BlockId, TrackedBlock>,
     /// Mapping from `BlockId` -> arena index for top-level blocks (supports `StrictEventual` back-patches).
     id_to_idx: BTreeMap<BlockId, usize>,
+    /// Deduplicated heading anchor tracker persistent across streaming patches.
+    slugger: HeadingSlugger,
     /// Currently displayed provisional tail block ID (if partial line creates a synthetic block).
     provisional_tail_id: Option<BlockId>,
     #[cfg(feature = "highlight")]
@@ -212,6 +285,7 @@ impl HtmlSession {
             html_opts,
             tracked: BTreeMap::new(),
             id_to_idx: BTreeMap::new(),
+            slugger: HeadingSlugger::new(),
             provisional_tail_id: None,
             #[cfg(feature = "highlight")]
             highlighter: None,
@@ -331,6 +405,7 @@ impl HtmlSession {
 
         // 1. Emit removals
         for (id, bk) in removed {
+            self.slugger.remove(id);
             batch.push_op(HtmlPatchOpKind::RemoveBlock, id, bk, PatchSlot::None, false, "");
         }
 
@@ -351,6 +426,7 @@ impl HtmlSession {
                 is_open,
                 track_unres,
                 &self.html_opts,
+                &mut self.slugger,
                 &mut html,
             );
 
@@ -526,6 +602,7 @@ impl HtmlSession {
                             false,
                             strict_eventual,
                             &self.html_opts,
+                            &mut self.slugger,
                             &mut final_html,
                         );
                         batch.push_op(
@@ -708,6 +785,7 @@ fn write_open_tag(
     out.push('>');
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_block(
     engine: &mut BlockEngine,
     idx: usize,
@@ -715,6 +793,7 @@ fn render_block(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    slugger: &mut HeadingSlugger,
     out: &mut String,
 ) {
     let blocks = &engine.blocks;
@@ -731,6 +810,7 @@ fn render_block(
         is_live_tail,
         track_unresolved,
         html_opts,
+        slugger,
         out,
     );
 }
@@ -776,6 +856,7 @@ fn render_block_ref(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    slugger: &mut HeadingSlugger,
     out: &mut String,
 ) {
     let blk = &blocks[idx];
@@ -796,6 +877,7 @@ fn render_block_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -839,6 +921,43 @@ fn render_block_ref(
                 5 => "h5",
                 _ => "h6",
             };
+            if html_opts.heading_ids {
+                let mut ctx = InlineContext {
+                    options,
+                    refs,
+                    footnote_defs,
+                    block_id,
+                    is_live_tail,
+                    track_unresolved,
+                };
+                let inlines = parse_inlines(content, &mut ctx);
+                let mut plain = String::new();
+                extract_plain_text(&inlines, &mut plain);
+                // Use arena `idx` as unique key for nested headings, `block_id` for top-level
+                let slug_key = if is_top {
+                    block_id
+                } else {
+                    BlockId((idx as u32) | 0x8000_0000)
+                };
+                let slug = slugger.slug_for(slug_key, &plain);
+                out.push('<');
+                out.push_str(tag);
+                out.push_str(" id=\"");
+                escape_html_text(&slug, out);
+                out.push('"');
+                if emit_id {
+                    out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                    if is_live_tail {
+                        out.push_str(" data-fmd-provisional=\"true\"");
+                    }
+                }
+                out.push('>');
+                render_inlines(&inlines, options, html_opts, out);
+                out.push_str("</");
+                out.push_str(tag);
+                out.push_str(">\n");
+                return;
+            }
             if emit_id {
                 write_open_tag(out, tag, block_id, is_live_tail, html_opts);
             } else {
@@ -955,6 +1074,7 @@ fn render_block_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -986,6 +1106,7 @@ fn render_block_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -1025,6 +1146,7 @@ fn render_block_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -1044,6 +1166,7 @@ fn render_block_ref(
                 is_live_tail,
                 track_unresolved,
                 html_opts,
+                slugger,
                 out,
             );
         }
@@ -1152,6 +1275,7 @@ fn render_block_ref(
                         is_live_tail,
                         track_unresolved,
                         html_opts,
+                        slugger,
                         out,
                     );
                 }
@@ -1173,6 +1297,7 @@ fn render_block_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -1192,6 +1317,7 @@ fn render_list_item_ref(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    slugger: &mut HeadingSlugger,
     out: &mut String,
 ) {
     let task_checked = match &blocks[item_idx].data {
@@ -1230,6 +1356,7 @@ fn render_list_item_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             } else if child_is_para {
@@ -1245,6 +1372,7 @@ fn render_list_item_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
                 out.push_str("</p>\n");
@@ -1260,6 +1388,7 @@ fn render_list_item_ref(
                     is_live_tail,
                     track_unresolved,
                     html_opts,
+                    slugger,
                     out,
                 );
             }
@@ -1278,6 +1407,7 @@ fn render_list_item_ref(
                 is_live_tail,
                 track_unresolved,
                 html_opts,
+                slugger,
                 out,
             );
         }
@@ -1368,7 +1498,13 @@ fn render_inlines(
     for node in inlines {
         match node {
             Inline::Text(s) => escape_html_text(s, out),
-            Inline::SoftBreak => out.push('\n'),
+            Inline::SoftBreak => {
+                if html_opts.soft_break_as_br {
+                    out.push_str("<br />\n");
+                } else {
+                    out.push('\n');
+                }
+            }
             Inline::HardBreak => out.push_str("<br />\n"),
             Inline::CodeSpan { code, provisional } => {
                 if *provisional && html_opts.emit_block_ids {

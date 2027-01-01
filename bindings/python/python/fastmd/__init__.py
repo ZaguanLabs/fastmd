@@ -96,6 +96,9 @@ def _load_ffi() -> ctypes.CDLL:
             lib.fmd_html_session_new.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8]
             lib.fmd_html_session_new.restype = ctypes.c_void_p
 
+            lib.fmd_html_session_new_ex.argtypes = [ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint32]
+            lib.fmd_html_session_new_ex.restype = ctypes.c_void_p
+
             lib.fmd_html_session_push.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_char_p,
@@ -117,6 +120,15 @@ def _load_ffi() -> ctypes.CDLL:
             ]
             lib.fmd_render_html.restype = _FmdOwnedBuffer
 
+            lib.fmd_render_html_ex.argtypes = [
+                ctypes.c_char_p,
+                ctypes.c_size_t,
+                ctypes.c_uint8,
+                ctypes.c_uint8,
+                ctypes.c_uint32,
+            ]
+            lib.fmd_render_html_ex.restype = _FmdOwnedBuffer
+
             lib.fmd_render_ansi.argtypes = [ctypes.c_char_p, ctypes.c_size_t, ctypes.c_uint32]
             lib.fmd_render_ansi.restype = _FmdOwnedBuffer
 
@@ -130,6 +142,33 @@ def _load_ffi() -> ctypes.CDLL:
     raise RuntimeError(f"Could not load {lib_name}; build fastmd-ffi or set FASTMD_LIB") from last_err
 
 
+def _encode_flags(
+    highlight: bool = True,
+    mathml: bool = False,
+    soft_break_as_br: bool = False,
+    heading_ids: bool = False,
+    block_external_images: bool = False,
+    external_link_rel: bool = False,
+    emit_block_ids: bool = True,
+) -> int:
+    flags = 0
+    if highlight:
+        flags |= 1 << 0
+    if mathml:
+        flags |= 1 << 1
+    if soft_break_as_br:
+        flags |= 1 << 2
+    if heading_ids:
+        flags |= 1 << 3
+    if block_external_images:
+        flags |= 1 << 4
+    if external_link_rel:
+        flags |= 1 << 5
+    if not emit_block_ids:
+        flags |= 1 << 6
+    return flags
+
+
 class HtmlSession:
     """Incremental streaming Markdown -> HTML patch session with sync and async iterators."""
 
@@ -139,6 +178,10 @@ class HtmlSession:
         security: SecurityProfile = SecurityProfile.PRESET_DEFAULT,
         highlight: bool = True,
         mathml: bool = False,
+        soft_break_as_br: bool = False,
+        heading_ids: bool = False,
+        block_external_images: bool = False,
+        external_link_rel: bool = False,
     ) -> None:
         self._native_sess = None
         self._ffi_lib = None
@@ -150,8 +193,16 @@ class HtmlSession:
             )
         else:
             self._ffi_lib = _load_ffi()
-            self._ffi_handle = self._ffi_lib.fmd_html_session_new(
-                int(preset), int(security), 1 if highlight else 0
+            flags = _encode_flags(
+                highlight=highlight,
+                mathml=mathml,
+                soft_break_as_br=soft_break_as_br,
+                heading_ids=heading_ids,
+                block_external_images=block_external_images,
+                external_link_rel=external_link_rel,
+            )
+            self._ffi_handle = self._ffi_lib.fmd_html_session_new_ex(
+                int(preset), int(security), flags
             )
 
     def push_wire(self, chunk: str | bytes) -> bytes:
@@ -220,12 +271,25 @@ def render_html(
     security: SecurityProfile = SecurityProfile.PRESET_DEFAULT,
     highlight: bool = True,
     mathml: bool = False,
+    soft_break_as_br: bool = False,
+    heading_ids: bool = False,
+    block_external_images: bool = False,
+    external_link_rel: bool = False,
 ) -> str:
     if _native is not None:
         return _native.render_html(markdown, int(preset), int(security), highlight, mathml)
     lib = _load_ffi()
     raw = markdown.encode("utf-8")
-    buf = lib.fmd_render_html(raw, len(raw), int(preset), int(security))
+    flags = _encode_flags(
+        highlight=highlight,
+        mathml=mathml,
+        soft_break_as_br=soft_break_as_br,
+        heading_ids=heading_ids,
+        block_external_images=block_external_images,
+        external_link_rel=external_link_rel,
+        emit_block_ids=False,
+    )
+    buf = lib.fmd_render_html_ex(raw, len(raw), int(preset), int(security), flags)
     try:
         return ctypes.string_at(buf.ptr, buf.len).decode("utf-8") if buf.ptr and buf.len else ""
     finally:

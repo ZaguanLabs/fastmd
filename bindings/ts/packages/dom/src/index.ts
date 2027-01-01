@@ -1,9 +1,13 @@
 /**
  * Ultra-lean zero-dependency DOM patch applier for fastmd's 6-op FMD1 protocol.
  *
- * Applies AppendBlock, ReplaceBlock, AppendBlockContent (O(line) inside code blocks
- * and O(row) inside tables), ReplaceBlockTail, RemoveBlock, and SealBlock directly
- * to a DOM container with zero virtual-DOM diffing overhead.
+ * Security-hardened for strict CSP & desktop/web AI clients:
+ * - Parses EVERY patch fragment inside an inert `<template>` (preventing speculative
+ *   image/script loads before `onBeforeInsert` runs).
+ * - Parses streamed `PatchSlot.TableBody` `<tr>` rows inside an inert
+ *   `<template><table><tbody>...</tbody></table></template>` so HTML5 table-context
+ *   rules never strip `<tr>` elements prior to sanitization.
+ * - Supports `finalizeInPlace()` for zero-teardown streaming -> static transitions.
  */
 
 import {
@@ -11,7 +15,17 @@ import {
   OpKind,
   PatchSlot,
   forEachFmd1Op,
+  type WirePatchOp,
 } from "../../wire/src/index.ts";
+
+export interface DomApplierOptions {
+  /**
+   * Optional hook invoked on every inert parsed fragment BEFORE insertion into the live DOM.
+   * Ideal for custom link classification, image policies, translated blocked-image badges,
+   * or extra DOM hardening.
+   */
+  onBeforeInsert?: (root: ParentNode, op: WirePatchOp) => void;
+}
 
 /** Browser DOM patch applier backed by a BlockId -> Element map. */
 export class FastMdDomApplier {
@@ -19,10 +33,12 @@ export class FastMdDomApplier {
   private readonly blocks = new Map<number, HTMLElement>();
   private readonly tails = new Map<number, HTMLElement>();
   private readonly tpl: HTMLTemplateElement;
+  private readonly onBeforeInsert?: (root: ParentNode, op: WirePatchOp) => void;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, options: DomApplierOptions = {}) {
     this.container = container;
     this.tpl = container.ownerDocument.createElement("template");
+    this.onBeforeInsert = options.onBeforeInsert;
   }
 
   /** Apply an entire FMD1 binary frame directly from WASM linear memory or Uint8Array. */
@@ -30,29 +46,23 @@ export class FastMdDomApplier {
     return forEachFmd1Op(
       frame,
       (kind, slot, blockKind, provisional, blockId, html) => {
-        this.applyOp(kind, slot, blockKind, provisional, blockId, html);
+        this.applyOp({ kind, slot, blockKind, provisional, blockId, html });
       }
     );
   }
 
-  applyOp(
-    kind: OpKind,
-    slot: PatchSlot,
-    _blockKind: BlockKind,
-    provisional: boolean,
-    blockId: number,
-    html: string
-  ): void {
+  applyOp(op: WirePatchOp): void {
+    const { kind, slot, provisional, blockId, html } = op;
     switch (kind) {
       case OpKind.AppendBlock: {
-        const el = this.parseSingleElement(html);
+        const el = this.parseSingleElement(html, op);
         if (!el) return;
         this.blocks.set(blockId, el);
         this.container.appendChild(el);
         break;
       }
       case OpKind.ReplaceBlock: {
-        const el = this.parseSingleElement(html);
+        const el = this.parseSingleElement(html, op);
         if (!el) return;
         const prev = this.blocks.get(blockId);
         if (prev && prev.parentNode === this.container) {
@@ -66,15 +76,16 @@ export class FastMdDomApplier {
       }
       case OpKind.AppendBlockContent: {
         const el = this.blocks.get(blockId);
-        if (!el) return;
+        if (!el || !html) return;
         if (slot === PatchSlot.CodeBody) {
           const code = el.querySelector("code");
           if (!code) return;
+          const frag = this.parseFragment(html, op);
           const tail = this.tails.get(blockId);
           if (tail && tail.parentNode === code) {
-            tail.insertAdjacentHTML("beforebegin", html);
+            code.insertBefore(frag, tail);
           } else {
-            code.insertAdjacentHTML("beforeend", html);
+            code.appendChild(frag);
           }
         } else if (slot === PatchSlot.TableBody) {
           let tbody = el.querySelector("tbody");
@@ -82,9 +93,14 @@ export class FastMdDomApplier {
             tbody = this.container.ownerDocument.createElement("tbody");
             el.appendChild(tbody);
           }
-          tbody.insertAdjacentHTML("beforeend", html);
+          // Parse <tr> rows inside an inert <table><tbody> so HTML5 never strips bare <tr>!
+          const rows = this.parseTableRows(html, op);
+          for (const row of rows) {
+            tbody.appendChild(row);
+          }
         } else {
-          el.insertAdjacentHTML("beforeend", html);
+          const frag = this.parseFragment(html, op);
+          el.appendChild(frag);
         }
         break;
       }
@@ -107,7 +123,8 @@ export class FastMdDomApplier {
           code.appendChild(tail);
           this.tails.set(blockId, tail);
         }
-        tail.innerHTML = html;
+        const frag = this.parseFragment(html, op);
+        tail.replaceChildren(frag);
         break;
       }
       case OpKind.RemoveBlock: {
@@ -134,15 +151,50 @@ export class FastMdDomApplier {
     }
   }
 
+  /**
+   * Finalize all rendered DOM nodes in place (streaming -> static transition with zero teardown):
+   * strips any leftover `data-fmd-provisional` markers and empty tail spans.
+   */
+  finalizeInPlace(): void {
+    for (const el of this.blocks.values()) {
+      el.removeAttribute("data-fmd-provisional");
+    }
+    for (const [id, tail] of this.tails.entries()) {
+      if (!tail.textContent) {
+        tail.remove();
+        this.tails.delete(id);
+      }
+    }
+  }
+
   clear(): void {
     this.container.textContent = "";
     this.blocks.clear();
     this.tails.clear();
   }
 
-  private parseSingleElement(html: string): HTMLElement | null {
+  private parseFragment(html: string, op: WirePatchOp): DocumentFragment {
     this.tpl.innerHTML = html;
-    return this.tpl.content.firstElementChild as HTMLElement | null;
+    const frag = this.tpl.content;
+    if (this.onBeforeInsert) {
+      this.onBeforeInsert(frag, op);
+    }
+    return frag;
+  }
+
+  private parseSingleElement(html: string, op: WirePatchOp): HTMLElement | null {
+    const frag = this.parseFragment(html, op);
+    return frag.firstElementChild as HTMLElement | null;
+  }
+
+  private parseTableRows(html: string, op: WirePatchOp): Element[] {
+    this.tpl.innerHTML = `<table><tbody>${html}</tbody></table>`;
+    const tbody = this.tpl.content.querySelector("tbody");
+    if (!tbody) return [];
+    if (this.onBeforeInsert) {
+      this.onBeforeInsert(tbody, op);
+    }
+    return Array.from(tbody.children);
   }
 }
 

@@ -59,10 +59,14 @@ Chunk 4: "fn main() {}\n```\n"
 ## Key Capabilities
 
 - **100% CommonMark 0.31.2 + GFM 0.29:** All 652 CommonMark + 24 official GFM extension examples pass statically and across 1-, 3-, 7-byte, and irregular chunk splits (`2,704/2,704`), with guaranteed $O(N)$ anti-DoS bounds.
-- **AI-Era Extensions & Security (`StrictAi` default):** Currency-safe `$`/`$$` and `\(`/`\[` math (+ optional `TeX → MathML` & `TeX → Unicode`), GitHub Alerts, footnotes, `<thinking>`/`<artifact>` semantic XML blocks (preserved structurally under `StrictAi` while raw `<script>`/`javascript:` is neutralized), fence metadata/Mermaid hooks, inline citations, and anti-exfiltration `ImagePolicy` (`BlockExternal`, `Allowlist`, `Proxy`).
+- **AI-Era Extensions & Security (`StrictAi` default):** Currency-safe `$`/`$$` and `\(`/`\[` math (+ optional `TeX → MathML` & `TeX → Unicode`), GitHub Alerts, footnotes, `<thinking>`/`<artifact>` semantic XML blocks (preserved structurally under `StrictAi` while raw `<script>`/`javascript:` is neutralized), fence metadata/Mermaid hooks, inline citations, chat vs. document soft breaks (`soft_break_as_br`), deduplicated GitHub-style heading anchor IDs (`heading_ids`), and anti-exfiltration `ImagePolicy` (`BlockExternal`, `Allowlist`, `Proxy`) exposed through both Rust and the WASM/C `*_ex` ABI.
 - **Built-in 505 MB/s line-stateful highlighter (`fastmd-highlight`):** Zero-alloc bit-packed `u64` `HighlightState` across 28 languages + generic fallback + pluggable `Highlighter` trait.
+- **Hardened zero-VDOM DOM applier (`@fastmd/dom`):** Parses every patch fragment inside an inert `<template>` (including `<template><table><tbody>...</tbody></table></template>` for streamed `<tr>` rows), supports an `onBeforeInsert` sanitization hook, and transitions streaming → static via `finalizeInPlace()` with zero DOM teardown.
 - **Dual-mode Terminal/TUI engine (`fastmd-term`):** Block-cached `StyledLine` diffs (`TermDocument`) + delta-encoded SGR ANSI (`TrueColor`/`256`/`16`/`Mono`, box-drawing tables, OSC-8 links).
 - **Zero-copy `FMD1` binary wire protocol (`fastmd-wire`):** Single flat little-endian buffer across FFI/WASM per chunk — zero JSON or per-node GC churn.
+
+> [!NOTE]
+> **Strict CSP (Tauri / Electron / Browser):** `WebAssembly.instantiate` requires `'wasm-unsafe-eval'` in your `script-src` CSP directive (`script-src 'self' 'wasm-unsafe-eval'`). Standard JavaScript `eval()` remains completely blocked.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specification.
 
@@ -78,7 +82,9 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design specificati
 
 ---
 
-## Benchmarks (`cargo run --release -p fastmd-cli -- bench`)
+## Benchmarks
+
+### Native Rust & Go (`cargo run --release -p fastmd-cli -- bench`)
 
 Measured on AMD Ryzen 7 5800H (single core):
 
@@ -89,6 +95,21 @@ Measured on AMD Ryzen 7 5800H (single core):
 | **Line-stateful Syntax Highlighting (`fastmd-highlight`, Rust)** | **`505.11 MB/s`** (**`0.27 µs/line`**) |
 | **Static Batch Parse + HTML (GFM, dense 1 MB corpus)** | **`150.30 MB/s`** |
 | **Go CGO Streaming (`BenchmarkStreamingGo`, 22-line highlighted code block)** | **`20.19 µs/doc`** (**`~0.88 µs/chunk`** incl. CGO + highlight + `FMD1` decode) |
+
+### Production WebAssembly Integration (Streamdown + Prism → FastMD WASM)
+
+Measured in a production Tauri/React/Vite desktop app replacing `streamdown` + `remark-gfm` + `remark-breaks` + `react-syntax-highlighter` (Prism) with full `fastmd-wasm` (28 languages + MathML):
+
+| Metric / Workload | Before (Streamdown + Prism) | After (FastMD WASM) | Improvement |
+| :--- | :--- | :--- | :--- |
+| **Markdown lazy JS chunks** | `582.8 KB` (`180.3 KB gz`) | `21.5 KB` (`7.3 KB gz`) | **-96.3% JS** |
+| **Total lazy payload (JS + WASM)** | `582.8 KB` (`180.3 KB gz`) | `444.3 KB` (`157.2 KB gz`) | **-23.1 KB gz** |
+| **`vite build` duration** | `19.96 s` | `4.83 s` | **4.1× faster** |
+| **Static 44.6 KB highlighted tech doc** | `558.71 ms` (`653 KB` HTML) | `0.507 ms` (`83.9 MB/s`, `179 KB` HTML) | **1,102× faster** (**3.6× smaller HTML**) |
+| **Streaming 6.5 KB doc (24 B chunks)** | `218.50 ms` (`finish 84.0 ms`) | `1.27 ms` (`p50 3.6 µs`, `finish 0.011 ms`) | **172× faster** |
+| **Streaming 300-line Rust block (39 KB, 120 B chunks)** | `1,672.37 ms` (`finish 1,114 ms`) | `7.65 ms` (`p50 13.8 µs`, `finish 0.011 ms`) | **219× faster** (**no finish freeze**) |
+| **Streaming 44.6 KB coding doc (256 B chunks)** | `704.08 ms` (`finish 531.6 ms`) | `2.11 ms` (`p50 11.0 µs`, `finish 0.012 ms`) | **334× faster** |
+| **WASM cold instantiate** | — | `3.48 ms` | One-time per session |
 
 ---
 

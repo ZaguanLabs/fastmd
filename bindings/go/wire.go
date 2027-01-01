@@ -29,6 +29,18 @@ const (
 	SecurityPresetDefault SecurityProfile = 255
 )
 
+type Flags uint32
+
+const (
+	FlagHighlight           Flags = 1 << 0
+	FlagMathML              Flags = 1 << 1
+	FlagSoftBreakBr         Flags = 1 << 2
+	FlagHeadingIDs          Flags = 1 << 3
+	FlagBlockExternalImages Flags = 1 << 4
+	FlagExternalLinkRel     Flags = 1 << 5
+	FlagNoBlockIDs          Flags = 1 << 6
+)
+
 type OpKind uint8
 
 const (

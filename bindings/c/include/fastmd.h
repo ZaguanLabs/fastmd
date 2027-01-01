@@ -27,6 +27,15 @@ extern "C" {
 #define FMD_SECURITY_UNSAFE_RAW     2u
 #define FMD_SECURITY_PRESET_DEFAULT 255u
 
+/* Extended Option Bitflags (for *_ex functions) */
+#define FMD_FLAG_HIGHLIGHT             (1u << 0)
+#define FMD_FLAG_MATHML                (1u << 1)
+#define FMD_FLAG_SOFT_BREAK_BR         (1u << 2)
+#define FMD_FLAG_HEADING_IDS           (1u << 3)
+#define FMD_FLAG_BLOCK_EXTERNAL_IMAGES (1u << 4)
+#define FMD_FLAG_EXTERNAL_LINK_REL     (1u << 5)
+#define FMD_FLAG_NO_BLOCK_IDS          (1u << 6)
+
 /* FMD1 Wire Op Kinds */
 #define FMD_OP_APPEND_BLOCK         0u
 #define FMD_OP_REPLACE_BLOCK        1u
@@ -86,17 +95,23 @@ uint32_t fmd_abi_version(void);
 /* Create a new incremental HTML streaming session. */
 FmdHtmlSession *fmd_html_session_new(uint8_t preset, uint8_t security, uint8_t highlight);
 
+/* Create a new incremental HTML streaming session with full FMD_FLAG_* bitflags. */
+FmdHtmlSession *fmd_html_session_new_ex(uint8_t preset, uint8_t security, uint32_t flags);
+
 /* Push UTF-8 chunk bytes into the session; returns borrowed FMD1 binary wire slice. */
 FmdSlice fmd_html_session_push(FmdHtmlSession *sess, const uint8_t *ptr, size_t len);
 
 /* Finalize the session; returns final borrowed FMD1 binary wire slice. */
 FmdSlice fmd_html_session_finish(FmdHtmlSession *sess);
 
-/* Free a session created by fmd_html_session_new. */
+/* Free a session created by fmd_html_session_new*. */
 void fmd_html_session_free(FmdHtmlSession *sess);
 
 /* One-shot Markdown -> HTML rendering (free result with fmd_buffer_free). */
 FmdOwnedBuffer fmd_render_html(const uint8_t *ptr, size_t len, uint8_t preset, uint8_t security);
+
+/* One-shot Markdown -> HTML rendering with full FMD_FLAG_* bitflags. */
+FmdOwnedBuffer fmd_render_html_ex(const uint8_t *ptr, size_t len, uint8_t preset, uint8_t security, uint32_t flags);
 
 /* One-shot Markdown -> ANSI terminal rendering (free result with fmd_buffer_free). */
 FmdOwnedBuffer fmd_render_ansi(const uint8_t *ptr, size_t len, uint32_t width);

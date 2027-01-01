@@ -44,13 +44,17 @@ static void verify_fmd1_frame(FmdSlice sl, uint32_t *total_ops, int *saw_hl) {
 int main(void) {
     assert(fmd_abi_version() == FASTMD_ABI_VERSION);
 
-    /* 1. Static HTML render with StrictAi security */
-    const char *doc = "# Hello **C11**\n\n<script>bad()</script>\n";
-    FmdOwnedBuffer html = fmd_render_html(
-        (const uint8_t *)doc, strlen(doc), FMD_PRESET_AI, FMD_SECURITY_STRICT_AI
+    /* 1. Static HTML render with StrictAi security + extended flags */
+    const char *doc = "# Hello **C11**\n\nLine 1\nLine 2\n\n<script>bad()</script>\n![leak](https://evil.test/x.png)\n";
+    uint32_t ex_flags = FMD_FLAG_HIGHLIGHT | FMD_FLAG_SOFT_BREAK_BR | FMD_FLAG_HEADING_IDS | FMD_FLAG_BLOCK_EXTERNAL_IMAGES;
+    FmdOwnedBuffer html = fmd_render_html_ex(
+        (const uint8_t *)doc, strlen(doc), FMD_PRESET_AI, FMD_SECURITY_STRICT_AI, ex_flags
     );
     assert(html.ptr != NULL && html.len > 0);
-    assert(memcmp(html.ptr, "<h1>Hello <strong>C11</strong></h1>", 35) == 0);
+    assert(slice_contains(html.ptr, html.len, "<h1 id=\"hello-c11\">Hello <strong>C11</strong></h1>"));
+    assert(slice_contains(html.ptr, html.len, "Line 1<br />\nLine 2"));
+    assert(!slice_contains(html.ptr, html.len, "evil.test"));
+    assert(!slice_contains(html.ptr, html.len, "<script>"));
     fmd_buffer_free(html);
 
     /* 2. Static ANSI render */

@@ -26,11 +26,16 @@ type HtmlSession struct {
 
 // NewHtmlSession creates a new streaming session. Always call Close() when done.
 func NewHtmlSession(preset Preset, security SecurityProfile, highlight bool) *HtmlSession {
-	var hl C.uint8_t
+	var flags Flags
 	if highlight {
-		hl = 1
+		flags |= FlagHighlight
 	}
-	p := C.fmd_html_session_new(C.uint8_t(preset), C.uint8_t(security), hl)
+	return NewHtmlSessionEx(preset, security, flags)
+}
+
+// NewHtmlSessionEx creates a streaming session with full Flag* bitflags.
+func NewHtmlSessionEx(preset Preset, security SecurityProfile, flags Flags) *HtmlSession {
+	p := C.fmd_html_session_new_ex(C.uint8_t(preset), C.uint8_t(security), C.uint32_t(flags))
 	return &HtmlSession{ptr: p}
 }
 
@@ -91,12 +96,17 @@ func (s *HtmlSession) Close() {
 
 // RenderHTML renders a complete Markdown document to HTML in one batched CGO call.
 func RenderHTML(markdown string, preset Preset, security SecurityProfile) string {
+	return RenderHTMLEx(markdown, preset, security, FlagNoBlockIDs)
+}
+
+// RenderHTMLEx renders a complete Markdown document to HTML with full Flag* bitflags.
+func RenderHTMLEx(markdown string, preset Preset, security SecurityProfile, flags Flags) string {
 	var p *C.uint8_t
 	raw := []byte(markdown)
 	if len(raw) > 0 {
 		p = (*C.uint8_t)(unsafe.Pointer(&raw[0]))
 	}
-	buf := C.fmd_render_html(p, C.size_t(len(raw)), C.uint8_t(preset), C.uint8_t(security))
+	buf := C.fmd_render_html_ex(p, C.size_t(len(raw)), C.uint8_t(preset), C.uint8_t(security), C.uint32_t(flags))
 	defer C.fmd_buffer_free(buf)
 	if buf.ptr == nil || buf.len == 0 {
 		return ""

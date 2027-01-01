@@ -4,7 +4,7 @@
 //!   fastmd render [--html | --ansi] [--preset ai|gfm|cm] [--width 90] [--highlight] [--mathml]
 //!   fastmd bench
 
-use fastmd_core::{Options, Preset};
+use fastmd_core::{ImagePolicy, Options, Preset};
 use fastmd_highlight::{DefaultHighlighter, HighlightState, Highlighter};
 use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html_with_options};
 use fastmd_term::{TermDocument, TermTheme, render_to_ansi};
@@ -36,6 +36,9 @@ fn run_stream_wire(args: &[String]) {
     let mut chunk_size = 16usize;
     let mut preset = Preset::Ai;
     let mut emit_ids = true;
+    let mut soft_break_as_br = false;
+    let mut heading_ids = false;
+    let mut block_external_images = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -52,6 +55,9 @@ fn run_stream_wire(args: &[String]) {
                 };
             }
             "--no-ids" => emit_ids = false,
+            "--breaks" => soft_break_as_br = true,
+            "--heading-ids" => heading_ids = true,
+            "--block-external-images" => block_external_images = true,
             _ => {}
         }
         i += 1;
@@ -60,10 +66,15 @@ fn run_stream_wire(args: &[String]) {
     let mut input = Vec::new();
     io::stdin().read_to_end(&mut input).expect("read stdin");
 
-    let opts = Options::from_preset(preset);
+    let mut opts = Options::from_preset(preset);
+    if block_external_images {
+        opts.image_policy = ImagePolicy::BlockExternal;
+    }
     let mut html_opts = HtmlRenderOptions::default();
     html_opts.emit_block_ids = emit_ids;
     html_opts.highlight_code = true;
+    html_opts.soft_break_as_br = soft_break_as_br;
+    html_opts.heading_ids = heading_ids;
     let mut sess = HtmlSession::with_html_options(opts, html_opts)
         .with_highlighter(Box::new(DefaultHighlighter::new()));
     let mut wire = Vec::with_capacity(4096);
@@ -92,6 +103,9 @@ fn run_render(args: &[String]) {
     let mut width = 90usize;
     let mut highlight = true;
     let mut mathml = false;
+    let mut soft_break_as_br = false;
+    let mut heading_ids = false;
+    let mut block_external_images = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -101,6 +115,9 @@ fn run_render(args: &[String]) {
             "--highlight" => highlight = true,
             "--no-highlight" => highlight = false,
             "--mathml" => mathml = true,
+            "--breaks" => soft_break_as_br = true,
+            "--heading-ids" => heading_ids = true,
+            "--block-external-images" => block_external_images = true,
             "--preset" if i + 1 < args.len() => {
                 i += 1;
                 preset = match args[i].as_str() {
@@ -120,12 +137,17 @@ fn run_render(args: &[String]) {
 
     let mut input = String::new();
     io::stdin().read_to_string(&mut input).expect("read stdin");
-    let opts = Options::from_preset(preset);
+    let mut opts = Options::from_preset(preset);
+    if block_external_images {
+        opts.image_policy = ImagePolicy::BlockExternal;
+    }
 
     if mode_html {
         let mut h = HtmlRenderOptions::default();
         h.highlight_code = highlight;
         h.render_mathml = mathml;
+        h.soft_break_as_br = soft_break_as_br;
+        h.heading_ids = heading_ids;
         print!("{}", render_to_html_with_options(&input, &opts, &h));
     } else {
         print!("{}", render_to_ansi(&input, &opts, width, &TermTheme::dark()));

@@ -14,6 +14,6 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 [dependencies]
 fastmd-core = { workspace = true, features = ["std"] }
 fastmd-highlight = { workspace = true, features = ["std", "langs-all"] }
-fastmd-html = { workspace = true, features = ["std", "highlight"] }
+fastmd-html = { workspace = true, features = ["std", "highlight", "math"] }
 fastmd-term = { workspace = true }
 fastmd-wire = { workspace = true, features = ["std"] }

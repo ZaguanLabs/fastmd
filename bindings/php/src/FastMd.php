@@ -22,10 +22,12 @@ final class FastMd
 
         uint32_t fmd_abi_version(void);
         FmdHtmlSession *fmd_html_session_new(uint8_t preset, uint8_t security, uint8_t highlight);
+        FmdHtmlSession *fmd_html_session_new_ex(uint8_t preset, uint8_t security, uint32_t flags);
         FmdSlice fmd_html_session_push(FmdHtmlSession *sess, const uint8_t *ptr, size_t len);
         FmdSlice fmd_html_session_finish(FmdHtmlSession *sess);
         void fmd_html_session_free(FmdHtmlSession *sess);
         FmdOwnedBuffer fmd_render_html(const uint8_t *ptr, size_t len, uint8_t preset, uint8_t security);
+        FmdOwnedBuffer fmd_render_html_ex(const uint8_t *ptr, size_t len, uint8_t preset, uint8_t security, uint32_t flags);
         FmdOwnedBuffer fmd_render_ansi(const uint8_t *ptr, size_t len, uint32_t width);
         void fmd_buffer_free(FmdOwnedBuffer buf);
     C;
@@ -45,18 +47,49 @@ final class FastMd
         return self::$ffi;
     }
 
+    public static function encodeFlags(
+        bool $highlight = true,
+        bool $mathml = false,
+        bool $softBreakAsBr = false,
+        bool $headingIds = false,
+        bool $blockExternalImages = false,
+        bool $externalLinkRel = false,
+        bool $emitBlockIds = true,
+    ): int {
+        return ($highlight ? (1 << 0) : 0)
+            | ($mathml ? (1 << 1) : 0)
+            | ($softBreakAsBr ? (1 << 2) : 0)
+            | ($headingIds ? (1 << 3) : 0)
+            | ($blockExternalImages ? (1 << 4) : 0)
+            | ($externalLinkRel ? (1 << 5) : 0)
+            | (!$emitBlockIds ? (1 << 6) : 0);
+    }
+
     public static function renderHtml(
         string $markdown,
         Preset $preset = Preset::Ai,
         SecurityProfile $security = SecurityProfile::PresetDefault,
         bool $highlight = true,
         bool $mathml = false,
+        bool $softBreakAsBr = false,
+        bool $headingIds = false,
+        bool $blockExternalImages = false,
+        bool $externalLinkRel = false,
     ): string {
         if (self::hasNativeExtension()) {
             return \fastmd_render_html($markdown, $preset->value, $security->value, $highlight, $mathml);
         }
         $ffi = self::ffi();
-        $buf = $ffi->fmd_render_html($markdown, strlen($markdown), $preset->value, $security->value);
+        $flags = self::encodeFlags(
+            $highlight,
+            $mathml,
+            $softBreakAsBr,
+            $headingIds,
+            $blockExternalImages,
+            $externalLinkRel,
+            false,
+        );
+        $buf = $ffi->fmd_render_html_ex($markdown, strlen($markdown), $preset->value, $security->value, $flags);
         try {
             return $buf->len > 0 ? FFI::string($buf->ptr, $buf->len) : '';
         } finally {
@@ -102,16 +135,29 @@ final class HtmlSession
         bool $highlight = true,
         bool $mathml = false,
         ?string $libPath = null,
+        bool $softBreakAsBr = false,
+        bool $headingIds = false,
+        bool $blockExternalImages = false,
+        bool $externalLinkRel = false,
     ) {
         if (class_exists('\\FastMd\\Native\\HtmlSession')) {
             $cls = '\\FastMd\\Native\\HtmlSession';
             $this->native = new $cls($preset->value, $security->value, $highlight, $mathml);
         } else {
             $this->ffi = FastMd::ffi($libPath);
-            $this->handle = $this->ffi->fmd_html_session_new(
+            $flags = FastMd::encodeFlags(
+                $highlight,
+                $mathml,
+                $softBreakAsBr,
+                $headingIds,
+                $blockExternalImages,
+                $externalLinkRel,
+                true,
+            );
+            $this->handle = $this->ffi->fmd_html_session_new_ex(
                 $preset->value,
                 $security->value,
-                $highlight ? 1 : 0,
+                $flags,
             );
         }
     }

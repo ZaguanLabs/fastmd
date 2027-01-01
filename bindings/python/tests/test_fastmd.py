@@ -15,10 +15,16 @@ from fastmd import (
 class FastMdPythonTests(unittest.TestCase):
     def test_static_render_html_and_ansi(self) -> None:
         html = render_html(
-            "# Hello **Python**\n\n<script>alert(1)</script>\n\n$x^2 + \\alpha$\n",
+            "# Hello **Python**\n\nLine 1\nLine 2\n\n## Hello Python\n\n<script>alert(1)</script>\n![leak](https://evil.test/x.png)\n\n$x^2 + \\alpha$\n",
             preset=Preset.AI,
+            soft_break_as_br=True,
+            heading_ids=True,
+            block_external_images=True,
         )
-        self.assertIn("<h1>Hello <strong>Python</strong></h1>", html)
+        self.assertIn('<h1 id="hello-python">Hello <strong>Python</strong></h1>', html)
+        self.assertIn('<h2 id="hello-python-1">Hello Python</h2>', html)
+        self.assertIn("Line 1<br />\nLine 2", html)
+        self.assertNotIn("evil.test", html)
         self.assertNotIn("<script>", html)
         self.assertIn("fastmd-math", html)
 

@@ -3,6 +3,7 @@
  *
  * Writes incoming UTF-8 chunk bytes into a reusable WASM scratch slab and reads
  * `FMD1` patch frames directly from WASM linear memory without intermediate JSON/AST copies.
+ * Supports both ABI v1 (`fmd_wasm_*`) and extended flags (`fmd_wasm_*_ex`).
  */
 
 import { decodeFmd1, type WirePatchOp } from "../../wire/src/index.ts";
@@ -23,6 +24,16 @@ export const SecurityProfile = {
 export type SecurityProfile =
   (typeof SecurityProfile)[keyof typeof SecurityProfile];
 
+export const Flags = {
+  Highlight: 1 << 0,
+  MathML: 1 << 1,
+  SoftBreakBr: 1 << 2,
+  HeadingIds: 1 << 3,
+  BlockExternalImages: 1 << 4,
+  ExternalLinkRel: 1 << 5,
+  NoBlockIds: 1 << 6,
+} as const;
+
 export interface FastMdWasmExports {
   memory: WebAssembly.Memory;
   fmd_alloc(len: number): number;
@@ -32,6 +43,11 @@ export interface FastMdWasmExports {
     security: number,
     highlight: number,
     mathml: number
+  ): number;
+  fmd_wasm_session_new_ex?(
+    preset: number,
+    security: number,
+    flags: number
   ): number;
   fmd_wasm_session_push(sess: number, ptr: number, len: number): bigint;
   fmd_wasm_session_finish(sess: number): bigint;
@@ -44,6 +60,13 @@ export interface FastMdWasmExports {
     highlight: number,
     mathml: number
   ): bigint;
+  fmd_wasm_render_html_ex?(
+    ptr: number,
+    len: number,
+    preset: number,
+    security: number,
+    flags: number
+  ): bigint;
 }
 
 export interface SessionOptions {
@@ -51,6 +74,28 @@ export interface SessionOptions {
   security?: SecurityProfile;
   highlight?: boolean;
   mathml?: boolean;
+  /** Render single soft newlines (`\n`) as `<br />\n` (chat mode) vs CommonMark reflow (document mode). */
+  softBreakAsBr?: boolean;
+  /** Auto-generate deduplicated GitHub-style `id="..."` anchor slugs on headings. */
+  headingIds?: boolean;
+  /** Block external remote `![alt](https://...)` images inside Rust before `<img>` tags are emitted. */
+  blockExternalImages?: boolean;
+  /** Add `rel="noopener noreferrer"` on external links under `StrictAi`. */
+  externalLinkRel?: boolean;
+  /** Emit `data-fmd-id` attributes on top-level streamed blocks (default: true for sessions). */
+  emitBlockIds?: boolean;
+}
+
+export function encodeSessionFlags(opts: SessionOptions = {}, isStatic = false): number {
+  let flags = 0;
+  if (opts.highlight !== false) flags |= Flags.Highlight;
+  if (opts.mathml) flags |= Flags.MathML;
+  if (opts.softBreakAsBr) flags |= Flags.SoftBreakBr;
+  if (opts.headingIds) flags |= Flags.HeadingIds;
+  if (opts.blockExternalImages) flags |= Flags.BlockExternalImages;
+  if (opts.externalLinkRel) flags |= Flags.ExternalLinkRel;
+  if (isStatic || opts.emitBlockIds === false) flags |= Flags.NoBlockIds;
+  return flags >>> 0;
 }
 
 const encoder = new TextEncoder();
@@ -115,14 +160,24 @@ export class FastMdWasm {
 
   renderHtml(markdown: string, opts: SessionOptions = {}): string {
     const [inPtr, inLen] = this.writeChunk(markdown);
-    const packed = this.exports.fmd_wasm_render_html(
-      inPtr,
-      inLen,
-      opts.preset ?? Preset.Ai,
-      opts.security ?? SecurityProfile.PresetDefault,
-      opts.highlight === false ? 0 : 1,
-      opts.mathml ? 1 : 0
-    );
+    const preset = opts.preset ?? Preset.Ai;
+    const security = opts.security ?? SecurityProfile.PresetDefault;
+    const packed = this.exports.fmd_wasm_render_html_ex
+      ? this.exports.fmd_wasm_render_html_ex(
+          inPtr,
+          inLen,
+          preset,
+          security,
+          encodeSessionFlags(opts, true)
+        )
+      : this.exports.fmd_wasm_render_html(
+          inPtr,
+          inLen,
+          preset,
+          security,
+          opts.highlight === false ? 0 : 1,
+          opts.mathml ? 1 : 0
+        );
     const outPtr = Number(packed & 0xffffffffn);
     const outLen = Number((packed >> 32n) & 0xffffffffn);
     if (outPtr === 0 || outLen === 0) return "";
@@ -140,12 +195,20 @@ export class WasmHtmlSession {
 
   constructor(wasm: FastMdWasm, opts: SessionOptions = {}) {
     this.wasm = wasm;
-    this.handle = wasm.exports.fmd_wasm_session_new(
-      opts.preset ?? Preset.Ai,
-      opts.security ?? SecurityProfile.PresetDefault,
-      opts.highlight === false ? 0 : 1,
-      opts.mathml ? 1 : 0
-    );
+    const preset = opts.preset ?? Preset.Ai;
+    const security = opts.security ?? SecurityProfile.PresetDefault;
+    this.handle = wasm.exports.fmd_wasm_session_new_ex
+      ? wasm.exports.fmd_wasm_session_new_ex(
+          preset,
+          security,
+          encodeSessionFlags(opts, false)
+        )
+      : wasm.exports.fmd_wasm_session_new(
+          preset,
+          security,
+          opts.highlight === false ? 0 : 1,
+          opts.mathml ? 1 : 0
+        );
   }
 
   /** Push chunk bytes and return a zero-copy FMD1 linear-memory view (valid until next push/finish/free). */

@@ -2,7 +2,9 @@
 //! StrictEventual footnote/ref back-patching, and Security Profiles / Image Exfiltration guardrails.
 
 use fastmd_core::{ImagePolicy, Options, Preset, ProvisionalMode, SecurityProfile};
-use fastmd_html::{HtmlPatchOpKind, HtmlSession, render_to_html};
+use fastmd_html::{
+    HtmlPatchOpKind, HtmlRenderOptions, HtmlSession, render_to_html, render_to_html_with_options,
+};
 
 #[test]
 fn ai_math_currency_safe_and_latex_delims() {
@@ -163,4 +165,44 @@ fn security_profiles_and_prompt_injection_image_exfiltration() {
     assert!(sf.contains("<b>ok</b>"), "got: {sf}");
     assert!(!sf.contains("onclick=\"bad()\">"), "event handler survived StandardSafe: {sf}");
     assert!(!sf.contains("<script>"), "script survived StandardSafe: {sf}");
+}
+
+#[test]
+fn chat_vs_document_soft_breaks_and_deduplicated_heading_ids() {
+    let opts = Options::from_preset(Preset::Ai);
+    let doc_md = "# Overview!\n\nLine 1\nLine 2\n\n## Overview\n\n### API v2.0 & Auth\n\n## Overview\n";
+
+    // Document mode: soft break stays '\n', heading IDs deduplicated GitHub-style
+    let mut doc_html_opts = HtmlRenderOptions::default();
+    doc_html_opts.heading_ids = true;
+    doc_html_opts.soft_break_as_br = false;
+    let doc_html = render_to_html_with_options(doc_md, &opts, &doc_html_opts);
+    assert!(doc_html.contains("<h1 id=\"overview\">Overview!</h1>"), "got: {doc_html}");
+    assert!(doc_html.contains("<p>Line 1\nLine 2</p>"), "document mode broke soft-break reflow: {doc_html}");
+    assert!(doc_html.contains("<h2 id=\"overview-1\">Overview</h2>"), "got: {doc_html}");
+    assert!(doc_html.contains("<h3 id=\"api-v20--auth\">API v2.0 &amp; Auth</h3>"), "got: {doc_html}");
+    assert!(doc_html.contains("<h2 id=\"overview-2\">Overview</h2>"), "got: {doc_html}");
+
+    // Chat mode: soft break renders as <br />\n
+    let mut chat_html_opts = HtmlRenderOptions::default();
+    chat_html_opts.soft_break_as_br = true;
+    let chat_html = render_to_html_with_options("Line 1\nLine 2\n", &opts, &chat_html_opts);
+    assert_eq!(chat_html, "<p>Line 1<br />\nLine 2</p>\n");
+
+    // Streaming deduplicated heading IDs remain stable across incremental chunks!
+    let mut stream_opts = HtmlRenderOptions::default();
+    stream_opts.emit_block_ids = true;
+    stream_opts.heading_ids = true;
+    let mut sess = HtmlSession::with_html_options(opts, stream_opts);
+    let mut emitted = String::new();
+    for chunk in doc_md.as_bytes().chunks(5) {
+        let b = sess.push(chunk);
+        emitted.push_str(&b.payload);
+    }
+    let fin = sess.finish();
+    emitted.push_str(&fin.payload);
+    assert!(emitted.contains("id=\"overview\""), "stream missing first slug: {emitted}");
+    assert!(emitted.contains("id=\"overview-1\""), "stream missing -1 slug: {emitted}");
+    assert!(emitted.contains("id=\"overview-2\""), "stream missing -2 slug: {emitted}");
+    assert!(!emitted.contains("id=\"overview-3\""), "duplicate slug incremented on same BlockId: {emitted}");
 }

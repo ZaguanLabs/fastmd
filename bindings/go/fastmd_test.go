@@ -25,6 +25,19 @@ func TestRenderHTMLAndANSI(t *testing.T) {
 	if !strings.Contains(ansi, "┌") || !strings.Contains(ansi, "Blazing") {
 		t.Fatalf("unexpected ANSI output: %s", ansi)
 	}
+
+	exHTML := RenderHTMLEx(
+		"# Guide\n\nA\nB\n\n## Guide\n\n![exfil](https://evil.test/a.png)\n",
+		PresetAI,
+		SecurityStrictAI,
+		FlagSoftBreakBr|FlagHeadingIDs|FlagBlockExternalImages,
+	)
+	if !strings.Contains(exHTML, `<h1 id="guide">Guide</h1>`) ||
+		!strings.Contains(exHTML, `<h2 id="guide-1">Guide</h2>`) ||
+		!strings.Contains(exHTML, "A<br />\nB") ||
+		strings.Contains(exHTML, "evil.test") {
+		t.Fatalf("unexpected RenderHTMLEx output: %s", exHTML)
+	}
 }
 
 func TestStreamingFMD1WithBackpatchAndHighlight(t *testing.T) {
