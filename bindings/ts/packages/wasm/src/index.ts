@@ -72,6 +72,7 @@ export interface FastMdWasmExports {
   fmd_wasm_session_free(sess: number): void;
   fmd_wasm_set_static_directives?(ptr: number, len: number): void;
   fmd_wasm_set_static_leading_whitespace_indent?(indent: number): void;
+  fmd_wasm_set_static_source_offset?(offset: number): void;
   fmd_wasm_render_html(
     ptr: number,
     len: number,
@@ -119,8 +120,10 @@ export interface SessionOptions {
   mathmlAriaLabel?: boolean;
   /** Demote unclosed block math (`$$` / `\[`) back to paragraphs on finalization. */
   requireClosedMath?: boolean;
-  /** Track and emit UTF-8 `data-sourcepos="<start>-<end>"` byte spans on blocks & inline elements. */
+  /** Track and emit UTF-8 `data-sourcepos="<start>-<end>"` byte spans on links, images, code blocks, list items, math, and directives. */
   sourcePositions?: boolean;
+  /** Base UTF-8 byte offset added to every emitted `data-sourcepos` range on static `renderHtml()` calls. */
+  sourceOffset?: number;
   /** Enable CJK-friendly `*`/`~` emphasis/strikethrough flanking rules. */
   cjkFriendly?: boolean;
   /** Allow single-tilde `~x~` strikethrough (default: true; set false to require `~~x~~`). */
@@ -183,6 +186,7 @@ export class FastMdWasm {
   private scratchCap = 0;
   private activeStaticDirectives = "";
   private activeStaticLwIndent = 0;
+  private activeStaticSourceOffset = 0;
 
   private constructor(exports: FastMdWasmExports) {
     this.exports = exports;
@@ -270,6 +274,15 @@ export class FastMdWasm {
     ) {
       this.exports.fmd_wasm_set_static_leading_whitespace_indent(lwIndent >>> 0);
       this.activeStaticLwIndent = lwIndent;
+    }
+
+    const sourceOffset = opts.sourceOffset ?? 0;
+    if (
+      sourceOffset !== this.activeStaticSourceOffset &&
+      this.exports.fmd_wasm_set_static_source_offset
+    ) {
+      this.exports.fmd_wasm_set_static_source_offset(sourceOffset >>> 0);
+      this.activeStaticSourceOffset = sourceOffset;
     }
 
     const [inPtr, inLen] = this.writeChunk(markdown);
