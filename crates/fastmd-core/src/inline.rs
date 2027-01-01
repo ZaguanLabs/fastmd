@@ -6,8 +6,9 @@ use crate::ir::BlockId;
 use crate::refdef::{RefIndex, parse_link_destination, parse_link_title};
 use crate::simd::find_any_lut;
 use crate::util::{
-    decode_entity, is_ascii_punctuation, is_cm_punctuation, is_cm_whitespace, normalize_label,
-    scan_html_closing_tag, scan_html_open_tag, unescape_string,
+    decode_entities_only, decode_entity, is_ascii_punctuation, is_cjk_char, is_cm_punctuation,
+    is_cm_whitespace, is_script_autolink_boundary, is_windows_path_str, normalize_label,
+    parse_directive_attrs, scan_html_closing_tag, scan_html_open_tag, unescape_string,
 };
 use alloc::borrow::Cow;
 use alloc::collections::BTreeMap;
@@ -41,27 +42,37 @@ pub enum Inline<'a> {
         title: Option<Cow<'a, str>>,
         children: Vec<Inline<'a>>,
         provisional: bool,
+        span: Option<(u32, u32)>,
     },
     Image {
         url: Cow<'a, str>,
         title: Option<Cow<'a, str>>,
         alt_children: Vec<Inline<'a>>,
         provisional: bool,
+        span: Option<(u32, u32)>,
     },
     HtmlInline(&'a str),
     InlineMath {
         tex: &'a str,
         provisional: bool,
+        span: Option<(u32, u32)>,
     },
     DisplayMath {
         tex: &'a str,
         provisional: bool,
+        span: Option<(u32, u32)>,
     },
     FootnoteRef {
         label: &'a str,
     },
     Citation {
         text: &'a str,
+    },
+    Directive {
+        name: &'a str,
+        children: Vec<Inline<'a>>,
+        attrs: Vec<(String, String)>,
+        span: Option<(u32, u32)>,
     },
 }
 
@@ -155,16 +166,26 @@ pub fn try_plain_inline_fast_path(input: &str, exts: Extensions) -> Option<&str>
     Some(trimmed)
 }
 
+/// Option-aware plain-text inline fast path (also skips fast path when directives are active).
 #[inline]
-fn may_contain_gfm_autolink(bytes: &[u8]) -> bool {
-    if crate::simd::find_byte(bytes, b'@').is_some() {
-        return true;
+pub fn try_plain_inline_fast_path_with_options<'a>(
+    input: &'a str,
+    options: &Options,
+) -> Option<&'a str> {
+    let trimmed = try_plain_inline_fast_path(input, options.extensions)?;
+    if !options.directives.is_empty() && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some()
+    {
+        return None;
     }
+    Some(trimmed)
+}
+
+#[inline]
+fn may_contain_gfm_url_autolink(bytes: &[u8]) -> bool {
     if let Some(pos) = crate::simd::find_byte(bytes, b':') {
         if pos + 2 < bytes.len() && bytes[pos + 1] == b'/' && bytes[pos + 2] == b'/' {
             return true;
         }
-        // Check if another `://` appears later
         if bytes[pos + 1..].windows(3).any(|w| w == b"://") {
             return true;
         }
@@ -177,28 +198,49 @@ fn may_contain_gfm_autolink(bytes: &[u8]) -> bool {
     false
 }
 
+#[inline]
+fn may_contain_gfm_autolink(bytes: &[u8]) -> bool {
+    if crate::simd::find_byte(bytes, b'@').is_some() {
+        return true;
+    }
+    may_contain_gfm_url_autolink(bytes)
+}
+
 /// Parse inline content into a vector of zero-copy `Inline<'a>` nodes in guaranteed $O(N)$ time.
 pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inline<'a>> {
-    let trimmed = input.trim_matches(|c| c == ' ' || c == '\t');
+    let trimmed_start = input.trim_start_matches(|c| c == ' ' || c == '\t');
+    let trim_lead = (input.len() - trimmed_start.len()) as u32;
+    let trimmed = trimmed_start.trim_end_matches(|c| c == ' ' || c == '\t');
     if trimmed.is_empty() {
         return Vec::new();
     }
 
     let lut = trigger_lut_for(ctx.options.extensions);
-    if find_any_lut(trimmed.as_bytes(), lut).is_none() {
+    let has_directives = !ctx.options.directives.is_empty()
+        && crate::simd::find_byte(trimmed.as_bytes(), b':').is_some();
+    if !has_directives && find_any_lut(trimmed.as_bytes(), lut).is_none() {
         let mut out = alloc::vec![Inline::Text(Cow::Borrowed(trimmed))];
         if ctx.options.extensions.contains(Extensions::AUTOLINKS)
             && may_contain_gfm_autolink(trimmed.as_bytes())
         {
-            apply_gfm_autolinks(&mut out, false);
+            apply_gfm_autolinks(
+                &mut out,
+                false,
+                ctx.options.autolink_boundaries,
+                ctx.options.source_positions.then_some(trim_lead),
+            );
         }
         return out;
     }
+
+    let check_inline_url_autolinks = ctx.options.extensions.contains(Extensions::AUTOLINKS)
+        && may_contain_gfm_url_autolink(trimmed.as_bytes());
 
     let mut parser = InlineParser {
         src: trimmed,
         bytes: trimmed.as_bytes(),
         pos: 0,
+        trim_lead,
         lut,
         nodes: Vec::with_capacity(16),
         head: None,
@@ -208,6 +250,12 @@ pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inl
         delim_tail: None,
         brackets: Vec::new(),
         unmatched_backtick_mask: 0,
+        no_more_latex_paren_close: false,
+        no_more_latex_bracket_close: false,
+        no_more_double_dollar: false,
+        no_more_single_dollar: false,
+        check_inline_url_autolinks,
+        check_directives: has_directives,
         smart_heal: ctx.is_live_tail && ctx.options.provisional_mode == ProvisionalMode::SmartHeal,
         ctx,
     };
@@ -218,7 +266,12 @@ pub fn parse_inlines<'a>(input: &'a str, ctx: &mut InlineContext<'_>) -> Vec<Inl
     if parser.ctx.options.extensions.contains(Extensions::AUTOLINKS)
         && may_contain_gfm_autolink(trimmed.as_bytes())
     {
-        apply_gfm_autolinks(&mut out, false);
+        apply_gfm_autolinks(
+            &mut out,
+            false,
+            parser.ctx.options.autolink_boundaries,
+            None,
+        );
     }
 
     out
@@ -228,6 +281,7 @@ struct InlineParser<'a, 'b, 'c> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    trim_lead: u32,
     lut: &'static [u8; 256],
     nodes: Vec<RawNode<'a>>,
     head: Option<usize>,
@@ -237,6 +291,13 @@ struct InlineParser<'a, 'b, 'c> {
     delim_tail: Option<usize>,
     brackets: Vec<Bracket>,
     unmatched_backtick_mask: u64,
+    /// Per-paragraph O(N) guards preventing quadratic rescans on unclosed TeX delimiters (Issue #2).
+    no_more_latex_paren_close: bool,
+    no_more_latex_bracket_close: bool,
+    no_more_double_dollar: bool,
+    no_more_single_dollar: bool,
+    check_inline_url_autolinks: bool,
+    check_directives: bool,
     smart_heal: bool,
     ctx: &'b mut InlineContext<'c>,
 }
@@ -360,16 +421,147 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
         out
     }
 
+    #[inline]
+    fn make_span(&self, start: usize, end: usize) -> Option<(u32, u32)> {
+        if self.ctx.options.source_positions {
+            Some((
+                self.trim_lead.saturating_add(start as u32),
+                self.trim_lead.saturating_add(end as u32),
+            ))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn inside_active_link_bracket(&self) -> bool {
+        self.brackets.iter().any(|b| b.active && !b.is_image)
+    }
+
+    #[inline]
+    fn has_active_opener(&self, delim_char: u8) -> bool {
+        let mut cur = self.delim_tail;
+        while let Some(idx) = cur {
+            let d = &self.delims[idx];
+            if d.active && d.can_open && d.delim_char == delim_char {
+                return true;
+            }
+            cur = d.prev;
+        }
+        false
+    }
+
     fn run(&mut self) {
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if self.lut[b as usize] == 0 {
                 let start = self.pos;
-                if let Some(rel) = find_any_lut(&self.bytes[start..], self.lut) {
-                    self.pos = start + rel;
+                let run_end = if let Some(rel) = find_any_lut(&self.bytes[start..], self.lut) {
+                    start + rel
                 } else {
-                    self.pos = self.bytes.len();
+                    self.bytes.len()
+                };
+
+                // Issue #4.1 & #9.5: Scan GFM extended URL autolinks BEFORE `*`/`_`/`~` enter emphasis!
+                let url_hit = if self.check_inline_url_autolinks && !self.inside_active_link_bracket()
+                {
+                    find_next_gfm_url_start(
+                        self.src,
+                        start,
+                        run_end,
+                        self.ctx.options.autolink_boundaries,
+                    )
+                } else {
+                    None
+                };
+
+                // Issue #9.7: Scan allowlisted inline text directives (`:name[label]{attrs}`)
+                let dir_hit = if self.check_directives {
+                    find_next_inline_directive(
+                        self.src,
+                        start,
+                        run_end,
+                        &self.ctx.options.directives,
+                    )
+                } else {
+                    None
+                };
+
+                match (url_hit, dir_hit) {
+                    (Some((u_pos, u_kind, u_prefix)), d)
+                        if d.as_ref().is_none_or(|(d_pos, ..)| u_pos <= *d_pos) =>
+                    {
+                        let require_dot = matches!(u_kind, GfmLinkKind::Www);
+                        let autolink_bounds = self.ctx.options.autolink_boundaries;
+                        if let Some(body_end) =
+                            scan_gfm_url_body(self.src, u_pos + u_prefix, require_dot, autolink_bounds)
+                        {
+                            let trim_u = !autolink_bounds || self.has_active_opener(b'_');
+                            let trim_t = !autolink_bounds || self.has_active_opener(b'~');
+                            if let Some(trimmed) =
+                                trim_gfm_url(&self.src[u_pos..body_end], trim_u, trim_t)
+                            {
+                                if require_dot || trimmed.len() > u_prefix {
+                                    let link_end = u_pos + trimmed.len();
+                                    if u_pos > start {
+                                        self.push_borrowed_text(&self.src[start..u_pos]);
+                                    }
+                                    let url = match u_kind {
+                                        GfmLinkKind::Www => {
+                                            let mut h = String::with_capacity(7 + trimmed.len());
+                                            h.push_str("http://");
+                                            h.push_str(trimmed);
+                                            Cow::Owned(h)
+                                        }
+                                        GfmLinkKind::Scheme => Cow::Borrowed(trimmed),
+                                        GfmLinkKind::Email => unreachable!(),
+                                    };
+                                    let span = self.make_span(u_pos, link_end);
+                                    self.push_node(Inline::Link {
+                                        url,
+                                        title: None,
+                                        children: alloc::vec![Inline::Text(Cow::Borrowed(trimmed))],
+                                        provisional: false,
+                                        span,
+                                    });
+                                    self.pos = link_end;
+                                    continue;
+                                }
+                            }
+                        }
+                        // False alarm prefix (e.g. `http:// `): advance past prefix safely
+                        let advance_to = (u_pos + u_prefix).min(run_end);
+                        self.push_borrowed_text(&self.src[start..advance_to]);
+                        self.pos = advance_to;
+                        continue;
+                    }
+                    (_, Some((d_pos, d_end, d_name, d_label, d_attrs))) => {
+                        if d_pos > start {
+                            self.push_borrowed_text(&self.src[start..d_pos]);
+                        }
+                        let children = if let Some(lbl) = d_label {
+                            if lbl.is_empty() {
+                                Vec::new()
+                            } else {
+                                parse_inlines(lbl, self.ctx)
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        let span = self.make_span(d_pos, d_end);
+                        self.push_node(Inline::Directive {
+                            name: d_name,
+                            children,
+                            attrs: d_attrs,
+                            span,
+                        });
+                        self.pos = d_end;
+                        continue;
+                    }
+                    _ => {}
                 }
+
+                self.pos = run_end;
                 self.push_borrowed_text(&self.src[start..self.pos]);
                 continue;
             }
@@ -459,6 +651,7 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
     }
 
     fn handle_backslash(&mut self) {
+        let bs_pos = self.pos;
         self.pos += 1;
         if self.pos >= self.bytes.len() {
             self.push_borrowed_text("\\");
@@ -474,43 +667,73 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             return;
         }
 
+        // Issue #9.4: Preserve literal backslashes inside Windows drive/UNC paths in prose,
+        // while still letting `\[` / `\]` consume `[` / `]` as escaped characters so
+        // `[C:\work\[id&#93;\page.tsx](url)` stays a valid link!
+        if self.ctx.options.windows_paths
+            && next != b'['
+            && next != b']'
+            && is_backslash_in_windows_path(self.bytes, bs_pos)
+        {
+            self.push_borrowed_text("\\");
+            return;
+        }
+
         if self.ctx.options.extensions.contains(Extensions::MATH_LATEX_DELIMS) {
             if next == b'(' {
-                if let Some(end) = find_latex_closer(&self.bytes[self.pos + 1..], b')') {
-                    let tex = &self.src[self.pos + 1..self.pos + 1 + end];
-                    self.pos = self.pos + 1 + end + 2;
-                    self.push_node(Inline::InlineMath {
-                        tex,
-                        provisional: false,
-                    });
-                    return;
-                } else if self.smart_heal && self.pos + 1 < self.bytes.len() {
+                if !self.no_more_latex_paren_close {
+                    if let Some(end) = find_latex_closer(&self.bytes[self.pos + 1..], b')') {
+                        let tex = &self.src[self.pos + 1..self.pos + 1 + end];
+                        let close_end = self.pos + 1 + end + 2;
+                        let span = self.make_span(bs_pos, close_end);
+                        self.pos = close_end;
+                        self.push_node(Inline::InlineMath {
+                            tex,
+                            provisional: false,
+                            span,
+                        });
+                        return;
+                    }
+                    self.no_more_latex_paren_close = true;
+                }
+                if self.smart_heal && self.pos + 1 < self.bytes.len() {
                     let tex = &self.src[self.pos + 1..];
                     if !tex.trim().is_empty() {
+                        let span = self.make_span(bs_pos, self.bytes.len());
                         self.pos = self.bytes.len();
                         self.push_node(Inline::InlineMath {
                             tex,
                             provisional: true,
+                            span,
                         });
                         return;
                     }
                 }
             } else if next == b'[' {
-                if let Some(end) = find_latex_closer(&self.bytes[self.pos + 1..], b']') {
-                    let tex = &self.src[self.pos + 1..self.pos + 1 + end];
-                    self.pos = self.pos + 1 + end + 2;
-                    self.push_node(Inline::DisplayMath {
-                        tex,
-                        provisional: false,
-                    });
-                    return;
-                } else if self.smart_heal && self.pos + 1 < self.bytes.len() {
+                if !self.no_more_latex_bracket_close {
+                    if let Some(end) = find_latex_closer(&self.bytes[self.pos + 1..], b']') {
+                        let tex = &self.src[self.pos + 1..self.pos + 1 + end];
+                        let close_end = self.pos + 1 + end + 2;
+                        let span = self.make_span(bs_pos, close_end);
+                        self.pos = close_end;
+                        self.push_node(Inline::DisplayMath {
+                            tex,
+                            provisional: false,
+                            span,
+                        });
+                        return;
+                    }
+                    self.no_more_latex_bracket_close = true;
+                }
+                if self.smart_heal && self.pos + 1 < self.bytes.len() {
                     let tex = &self.src[self.pos + 1..];
                     if !tex.trim().is_empty() {
+                        let span = self.make_span(bs_pos, self.bytes.len());
                         self.pos = self.bytes.len();
                         self.push_node(Inline::DisplayMath {
                             tex,
                             provisional: true,
+                            span,
                         });
                         return;
                     }
@@ -615,8 +838,20 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
         let before_punct = is_cm_punctuation(before);
         let after_punct = is_cm_punctuation(after);
 
-        let left_flanking = !after_ws && (!after_punct || before_ws || before_punct);
-        let right_flanking = !before_ws && (!before_punct || after_ws || after_punct);
+        let mut left_flanking = !after_ws && (!after_punct || before_ws || before_punct);
+        let mut right_flanking = !before_ws && (!before_punct || after_ws || after_punct);
+
+        // Issue #9.2: Opt-in `cjk_friendly` flanking for `*` and `~` next to CJK / CJK punctuation.
+        if self.ctx.options.cjk_friendly && (delim_char == b'*' || delim_char == b'~') {
+            let before_cjk = is_cjk_char(before);
+            let after_cjk = is_cjk_char(after);
+            if !after_ws && (before_cjk || (after_punct && after_cjk)) {
+                left_flanking = true;
+            }
+            if !before_ws && (after_cjk || (before_punct && before_cjk)) {
+                right_flanking = true;
+            }
+        }
 
         let (can_open, can_close) = match delim_char {
             b'_' => (
@@ -624,7 +859,13 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                 right_flanking && (!left_flanking || after_punct),
             ),
             b'~' => {
-                if count <= 2 {
+                // Issue #9.3: Allow disabling single-tilde `~x~` strikethrough while keeping `~~x~~`.
+                let allowed = if self.ctx.options.single_tilde_strikethrough {
+                    count <= 2
+                } else {
+                    count == 2
+                };
+                if allowed {
                     (left_flanking, right_flanking)
                 } else {
                     (false, false)
@@ -676,16 +917,19 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
     }
 
     fn handle_open_angle(&mut self) {
+        let start = self.pos;
         let rest = &self.bytes[self.pos..];
 
         if let Some((uri, len)) = scan_uri_autolink(rest) {
             let uri_str = &self.src[self.pos + 1..self.pos + 1 + uri.len()];
             self.pos += len;
+            let span = self.make_span(start, self.pos);
             self.push_node(Inline::Link {
                 url: Cow::Borrowed(uri_str),
                 title: None,
                 children: alloc::vec![Inline::Text(Cow::Borrowed(uri_str))],
                 provisional: false,
+                span,
             });
             return;
         }
@@ -696,11 +940,13 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             url.push_str("mailto:");
             url.push_str(email);
             self.pos += total_len;
+            let span = self.make_span(start, self.pos);
             self.push_node(Inline::Link {
                 url: Cow::Owned(url),
                 title: None,
                 children: alloc::vec![Inline::Text(Cow::Borrowed(email))],
                 provisional: false,
+                span,
             });
             return;
         }
@@ -761,7 +1007,9 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                 .any(|b| matches!(b, b' ' | b'\t' | b'\n' | b'[' | b']'))
         {
             let fn_label = &raw_label[1..];
-            if self.ctx.footnote_defs.contains_key(fn_label) {
+            // Issue #3.2: Case-insensitive Unicode-normalized footnote label lookup.
+            let norm_fn = normalize_label(fn_label);
+            if self.ctx.footnote_defs.contains_key(&norm_fn) {
                 let first_child = self.nodes[opener.node_idx].next;
                 self.extract_between(first_child, None);
                 self.remove_node(opener.node_idx);
@@ -769,7 +1017,7 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                 return;
             } else if self.ctx.track_unresolved {
                 self.ctx.refs.record_unresolved_footnote(
-                    String::from(fn_label),
+                    norm_fn,
                     self.ctx.block_id,
                     self.ctx.options.limits.max_pending_backrefs,
                 );
@@ -777,7 +1025,10 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
         }
 
         if self.pos < self.bytes.len() && self.bytes[self.pos] == b'(' {
-            if let Some((dest, title, end_pos)) = parse_inline_link_tail(self.src, self.pos) {
+            let win_paths = self.ctx.options.windows_paths;
+            if let Some((dest, title, end_pos)) =
+                parse_inline_link_tail(self.src, self.pos, win_paths)
+            {
                 self.pos = end_pos;
                 self.finalize_link_or_image(opener, dest, title, false);
                 return;
@@ -885,12 +1136,14 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             }
         }
 
+        let span = self.make_span(opener.byte_pos, self.pos);
         if opener.is_image {
             self.push_node(Inline::Image {
                 url,
                 title,
                 alt_children: children,
                 provisional,
+                span,
             });
         } else {
             self.push_node(Inline::Link {
@@ -898,6 +1151,7 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                 title,
                 children,
                 provisional,
+                span,
             });
         }
     }
@@ -906,21 +1160,30 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
         let start = self.pos;
         if self.pos + 1 < self.bytes.len() && self.bytes[self.pos + 1] == b'$' {
             let content_start = self.pos + 2;
-            if let Some(rel) = find_double_dollar(&self.bytes[content_start..]) {
-                let tex = self.src[content_start..content_start + rel].trim();
-                self.pos = content_start + rel + 2;
-                self.push_node(Inline::DisplayMath {
-                    tex,
-                    provisional: false,
-                });
-                return;
-            } else if self.smart_heal && content_start < self.bytes.len() {
+            if !self.no_more_double_dollar {
+                if let Some(rel) = find_double_dollar(&self.bytes[content_start..]) {
+                    let tex = self.src[content_start..content_start + rel].trim();
+                    let close_end = content_start + rel + 2;
+                    let span = self.make_span(start, close_end);
+                    self.pos = close_end;
+                    self.push_node(Inline::DisplayMath {
+                        tex,
+                        provisional: false,
+                        span,
+                    });
+                    return;
+                }
+                self.no_more_double_dollar = true;
+            }
+            if self.smart_heal && content_start < self.bytes.len() {
                 let tex = self.src[content_start..].trim();
                 if !tex.is_empty() {
+                    let span = self.make_span(start, self.bytes.len());
                     self.pos = self.bytes.len();
                     self.push_node(Inline::DisplayMath {
                         tex,
                         provisional: true,
+                        span,
                     });
                     return;
                 }
@@ -939,28 +1202,72 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             return;
         }
 
-        let mut scan = content_start;
-        while scan < self.bytes.len() {
-            match self.bytes[scan] {
-                b'\\' if scan + 1 < self.bytes.len() => {
-                    scan += 2;
-                }
-                b'$' => {
-                    let prev_b = self.bytes[scan - 1];
-                    let next_is_digit =
-                        scan + 1 < self.bytes.len() && self.bytes[scan + 1].is_ascii_digit();
-                    if !matches!(prev_b, b' ' | b'\t' | b'\n') && !next_is_digit {
-                        let tex = &self.src[content_start..scan];
-                        self.pos = scan + 1;
-                        self.push_node(Inline::InlineMath {
-                            tex,
-                            provisional: false,
-                        });
-                        return;
+        // Issue #2: Skip code spans & balanced Markdown link destinations, abort immediately
+        // on invalid unescaped `$` (currency / env vars / spaced `$`), and cache EOF for O(N).
+        if !self.no_more_single_dollar {
+            let win_paths = self.ctx.options.windows_paths;
+            let mut scan = content_start;
+            let mut aborted = false;
+            while scan < self.bytes.len() {
+                match self.bytes[scan] {
+                    b'\\' if scan + 1 < self.bytes.len() => {
+                        scan += 2;
                     }
-                    scan += 1;
+                    b'`' => {
+                        let run_start = scan;
+                        while scan < self.bytes.len() && self.bytes[scan] == b'`' {
+                            scan += 1;
+                        }
+                        let ticks = scan - run_start;
+                        let bit = if ticks <= 64 { Some(1u64 << (ticks - 1)) } else { None };
+                        if bit.is_none_or(|b| (self.unmatched_backtick_mask & b) == 0) {
+                            if let Some(close_end) =
+                                find_matching_backticks_inline(self.bytes, scan, ticks)
+                            {
+                                scan = close_end;
+                            } else if let Some(b) = bit {
+                                self.unmatched_backtick_mask |= b;
+                            }
+                        }
+                    }
+                    b']' if scan + 1 < self.bytes.len() && self.bytes[scan + 1] == b'(' => {
+                        if let Some((_, _, end_pos)) =
+                            parse_inline_link_tail(self.src, scan + 1, win_paths)
+                        {
+                            scan = end_pos;
+                        } else {
+                            scan += 1;
+                        }
+                    }
+                    b'$' => {
+                        let prev_b = self.bytes[scan - 1];
+                        let next_b = self.bytes.get(scan + 1).copied();
+                        let prev_is_ws = matches!(prev_b, b' ' | b'\t' | b'\n');
+                        let next_is_digit = next_b.is_some_and(|b| b.is_ascii_digit());
+                        let env_var_boundary = matches!(prev_b, b'/' | b',' | b'-' | b'[' | b'(')
+                            && next_b.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+                        if !prev_is_ws && !next_is_digit && !env_var_boundary {
+                            let tex = &self.src[content_start..scan];
+                            let close_end = scan + 1;
+                            let span = self.make_span(start, close_end);
+                            self.pos = close_end;
+                            self.push_node(Inline::InlineMath {
+                                tex,
+                                provisional: false,
+                                span,
+                            });
+                            return;
+                        }
+                        // Unescaped `$` failed closing validation (e.g. `$HOME,$PATH`, `$5 ... $10`):
+                        // abort immediately so prose / env vars / currency never pair across tokens.
+                        aborted = true;
+                        break;
+                    }
+                    _ => scan += 1,
                 }
-                _ => scan += 1,
+            }
+            if !aborted {
+                self.no_more_single_dollar = true;
             }
         }
 
@@ -971,10 +1278,12 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b',' | b'k' | b'M' | b'B'));
             if !tail.is_empty() && !looks_like_currency && !tail.contains('\n') {
+                let span = self.make_span(start, self.bytes.len());
                 self.pos = self.bytes.len();
                 self.push_node(Inline::InlineMath {
                     tex: tail,
                     provisional: true,
+                    span,
                 });
                 return;
             }
@@ -1260,6 +1569,7 @@ fn unescape_cow<'a>(input: &'a str) -> Cow<'a, str> {
 fn parse_inline_link_tail<'a>(
     src: &'a str,
     open_paren_pos: usize,
+    windows_paths: bool,
 ) -> Option<(Cow<'a, str>, Option<Cow<'a, str>>, usize)> {
     let bytes = src.as_bytes();
     let mut i = open_paren_pos + 1;
@@ -1302,7 +1612,17 @@ fn parse_inline_link_tail<'a>(
         }
     }
 
-    Some((unescape_cow(dest_str), title, i + 1))
+    let final_dest = if windows_paths && is_windows_path_str(dest_str) {
+        if crate::simd::find_byte(dest_str.as_bytes(), b'&').is_none() {
+            Cow::Borrowed(dest_str)
+        } else {
+            Cow::Owned(decode_entities_only(dest_str))
+        }
+    } else {
+        unescape_cow(dest_str)
+    };
+
+    Some((final_dest, title, i + 1))
 }
 
 fn scan_link_label(src: &str, open_bracket: usize) -> Option<(&str, usize)> {
@@ -1547,16 +1867,248 @@ pub fn extract_plain_text(inlines: &[Inline<'_>], out: &mut String) {
                 out.push_str(text);
                 out.push(']');
             }
+            Inline::Directive { children, .. } => extract_plain_text(children, out),
             Inline::HtmlInline(_) => {}
         }
     }
+}
+
+fn find_matching_backticks_inline(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
+    let mut scan = start;
+    while scan < bytes.len() {
+        if let Some(rel) = crate::simd::find_byte(&bytes[scan..], b'`') {
+            let run_start = scan + rel;
+            let mut run_end = run_start;
+            while run_end < bytes.len() && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            if run_end - run_start == ticks {
+                return Some(run_end);
+            }
+            scan = run_end;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+/// True if the backslash at `bs_pos` lies inside a Windows drive path (`C:\...`)
+/// or UNC path (`\\HOST\Share\...`) in prose (Issue #9.4).
+fn is_backslash_in_windows_path(bytes: &[u8], bs_pos: usize) -> bool {
+    // 1. Direct start of UNC path `\\HOST...`
+    if bs_pos + 2 < bytes.len()
+        && bytes[bs_pos + 1] == b'\\'
+        && bytes[bs_pos + 2].is_ascii_alphanumeric()
+        && (bs_pos == 0 || is_win_path_boundary(bytes[bs_pos - 1]))
+    {
+        return true;
+    }
+
+    // 2. Scan backwards over continuous path segment to find `[A-Za-z]:\` or `\\HOST`
+    let mut k = bs_pos;
+    while k > 0 {
+        let prev = bytes[k - 1];
+        if prev <= 0x20 || matches!(prev, b'<' | b'>' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'`') {
+            break;
+        }
+        k -= 1;
+    }
+    // Check drive prefix `[A-Za-z]:\` at `k`
+    if k + 2 <= bs_pos
+        && bytes[k].is_ascii_alphabetic()
+        && bytes[k + 1] == b':'
+        && bytes[k + 2] == b'\\'
+        && (k == 0 || is_win_path_boundary(bytes[k - 1]))
+    {
+        return true;
+    }
+    // Check UNC prefix `\\<alnum>` at `k`
+    if k + 2 < bytes.len()
+        && k + 1 <= bs_pos
+        && bytes[k] == b'\\'
+        && bytes[k + 1] == b'\\'
+        && bytes[k + 2].is_ascii_alphanumeric()
+        && (k == 0 || is_win_path_boundary(bytes[k - 1]))
+    {
+        return true;
+    }
+    false
+}
+
+#[inline]
+fn is_win_path_boundary(b: u8) -> bool {
+    b <= 0x20 || matches!(b, b'<' | b'>' | b'"' | b'\'' | b'(' | b')' | b'[' | b']' | b'`' | b',' | b';')
+}
+
+/// Find the earliest allowlisted inline text directive (`:name[label]{attrs}`) in `src[start..limit]`.
+fn find_next_inline_directive<'a>(
+    src: &'a str,
+    start: usize,
+    limit: usize,
+    allowlist: &[String],
+) -> Option<(usize, usize, &'a str, Option<&'a str>, Vec<(String, String)>)> {
+    let bytes = src.as_bytes();
+    let mut scan = start;
+    while scan < limit {
+        let rel = crate::simd::find_byte(&bytes[scan..limit], b':')?;
+        let pos = scan + rel;
+        if let Some((end, name, label, attrs)) = try_parse_inline_directive(src, pos, allowlist) {
+            return Some((pos, end, name, label, attrs));
+        }
+        scan = pos + 1;
+    }
+    None
+}
+
+fn try_parse_inline_directive<'a>(
+    src: &'a str,
+    pos: usize,
+    allowlist: &[String],
+) -> Option<(usize, &'a str, Option<&'a str>, Vec<(String, String)>)> {
+    let bytes = src.as_bytes();
+    if pos + 1 >= bytes.len() || bytes[pos] != b':' || !bytes[pos + 1].is_ascii_alphabetic() {
+        return None;
+    }
+    if pos > 0 && (bytes[pos - 1] == b':' || bytes[pos - 1].is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut i = pos + 2;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+    {
+        i += 1;
+    }
+    let name = &src[pos + 1..i];
+    if !allowlist.iter().any(|allowed| allowed == name) {
+        return None;
+    }
+
+    let mut label = None;
+    if i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        let l_start = i;
+        let mut depth = 1u32;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                depth += 1;
+            } else if bytes[i] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    label = Some(&src[l_start..i]);
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+
+    let mut attrs = Vec::new();
+    if i < bytes.len() && bytes[i] == b'{' {
+        i += 1;
+        let a_start = i;
+        let mut quote: Option<u8> = None;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'}' {
+                attrs = parse_directive_attrs(&src[a_start..i]);
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return None;
+        }
+    }
+
+    Some((i, name, label, attrs))
+}
+
+/// Find the earliest GFM extended URL autolink starter (`www.`, `http://`, `https://`, `ftp://`)
+/// whose start index lies in `[start, limit)`.
+fn find_next_gfm_url_start(
+    src: &str,
+    start: usize,
+    limit: usize,
+    autolink_boundaries: bool,
+) -> Option<(usize, GfmLinkKind, usize)> {
+    let bytes = src.as_bytes();
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'w' && bytes[i..].starts_with(b"www.") && is_url_start_boundary(src, i, autolink_boundaries)
+        {
+            return Some((i, GfmLinkKind::Www, 4));
+        }
+        if matches!(b, b'h' | b'H' | b'f' | b'F') {
+            let scheme_len =
+                if bytes[i..].len() >= 8 && bytes[i..i + 8].eq_ignore_ascii_case(b"https://") {
+                    8
+                } else if bytes[i..].len() >= 7 && bytes[i..i + 7].eq_ignore_ascii_case(b"http://")
+                {
+                    7
+                } else if bytes[i..].len() >= 6 && bytes[i..i + 6].eq_ignore_ascii_case(b"ftp://") {
+                    6
+                } else {
+                    0
+                };
+            if scheme_len > 0 && is_url_start_boundary(src, i, autolink_boundaries) {
+                return Some((i, GfmLinkKind::Scheme, scheme_len));
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn is_url_start_boundary(src: &str, pos: usize, autolink_boundaries: bool) -> bool {
+    if pos == 0 {
+        return true;
+    }
+    let b = src.as_bytes()[pos - 1];
+    if is_autolink_boundary(b) {
+        return true;
+    }
+    if autolink_boundaries && b >= 0x80 {
+        if let Some(ch) = src[..pos].chars().next_back() {
+            return is_script_autolink_boundary(ch) || is_cjk_char(ch);
+        }
+    }
+    false
 }
 
 // ============================================================================
 // GFM §6.9 Extended Autolinks (handles contiguous adjacent Text nodes cleanly)
 // ============================================================================
 
-fn apply_gfm_autolinks<'a>(nodes: &mut Vec<Inline<'a>>, in_link: bool) {
+fn apply_gfm_autolinks<'a>(
+    nodes: &mut Vec<Inline<'a>>,
+    in_link: bool,
+    autolink_boundaries: bool,
+    plain_base_offset: Option<u32>,
+) {
     if in_link {
         return;
     }
@@ -1591,7 +2143,7 @@ fn apply_gfm_autolinks<'a>(nodes: &mut Vec<Inline<'a>>, in_link: bool) {
             Inline::Emph { children, .. }
             | Inline::Strong { children, .. }
             | Inline::Strikethrough { children, .. } => {
-                apply_gfm_autolinks(children, false);
+                apply_gfm_autolinks(children, false, autolink_boundaries, None);
                 i += 1;
             }
             Inline::Text(cow) => {
@@ -1600,8 +2152,12 @@ fn apply_gfm_autolinks<'a>(nodes: &mut Vec<Inline<'a>>, in_link: bool) {
                     continue;
                 }
                 let replacement = match cow {
-                    Cow::Borrowed(s) => split_gfm_autolinks_borrowed(s),
-                    Cow::Owned(s) => split_gfm_autolinks_owned(s),
+                    Cow::Borrowed(s) => {
+                        split_gfm_autolinks_borrowed(s, autolink_boundaries, plain_base_offset)
+                    }
+                    Cow::Owned(s) => {
+                        split_gfm_autolinks_owned(s, autolink_boundaries, plain_base_offset)
+                    }
                 };
                 if let Some(rep) = replacement {
                     let count = rep.len();
@@ -1616,8 +2172,12 @@ fn apply_gfm_autolinks<'a>(nodes: &mut Vec<Inline<'a>>, in_link: bool) {
     }
 }
 
-fn split_gfm_autolinks_borrowed<'a>(text: &'a str) -> Option<Vec<Inline<'a>>> {
-    let spans = find_gfm_autolink_spans(text)?;
+fn split_gfm_autolinks_borrowed<'a>(
+    text: &'a str,
+    autolink_boundaries: bool,
+    base_off: Option<u32>,
+) -> Option<Vec<Inline<'a>>> {
+    let spans = find_gfm_autolink_spans(text, autolink_boundaries)?;
     let mut out = Vec::with_capacity(spans.len() * 2 + 1);
     let mut last = 0;
     for (start, end, kind) in spans {
@@ -1640,11 +2200,13 @@ fn split_gfm_autolinks_borrowed<'a>(text: &'a str) -> Option<Vec<Inline<'a>>> {
                 Cow::Owned(h)
             }
         };
+        let span = base_off.map(|b| (b.saturating_add(start as u32), b.saturating_add(end as u32)));
         out.push(Inline::Link {
             url,
             title: None,
             children: alloc::vec![Inline::Text(Cow::Borrowed(matched))],
             provisional: false,
+            span,
         });
         last = end;
     }
@@ -1654,8 +2216,12 @@ fn split_gfm_autolinks_borrowed<'a>(text: &'a str) -> Option<Vec<Inline<'a>>> {
     Some(out)
 }
 
-fn split_gfm_autolinks_owned<'a>(text: &str) -> Option<Vec<Inline<'a>>> {
-    let spans = find_gfm_autolink_spans(text)?;
+fn split_gfm_autolinks_owned<'a>(
+    text: &str,
+    autolink_boundaries: bool,
+    base_off: Option<u32>,
+) -> Option<Vec<Inline<'a>>> {
+    let spans = find_gfm_autolink_spans(text, autolink_boundaries)?;
     let mut out = Vec::with_capacity(spans.len() * 2 + 1);
     let mut last = 0;
     for (start, end, kind) in spans {
@@ -1678,11 +2244,13 @@ fn split_gfm_autolinks_owned<'a>(text: &str) -> Option<Vec<Inline<'a>>> {
                 Cow::Owned(h)
             }
         };
+        let span = base_off.map(|b| (b.saturating_add(start as u32), b.saturating_add(end as u32)));
         out.push(Inline::Link {
             url,
             title: None,
             children: alloc::vec![Inline::Text(Cow::Owned(String::from(matched)))],
             provisional: false,
+            span,
         });
         last = end;
     }
@@ -1699,7 +2267,10 @@ enum GfmLinkKind {
     Email,
 }
 
-fn find_gfm_autolink_spans(text: &str) -> Option<Vec<(usize, usize, GfmLinkKind)>> {
+fn find_gfm_autolink_spans(
+    text: &str,
+    autolink_boundaries: bool,
+) -> Option<Vec<(usize, usize, GfmLinkKind)>> {
     let bytes = text.as_bytes();
     let mut spans = Vec::new();
     let mut last_emit = 0usize;
@@ -1708,10 +2279,12 @@ fn find_gfm_autolink_spans(text: &str) -> Option<Vec<(usize, usize, GfmLinkKind)
     while i < bytes.len() {
         if i + 4 < bytes.len()
             && bytes[i..].starts_with(b"www.")
-            && (i == 0 || is_autolink_boundary(bytes[i - 1]))
+            && is_url_start_boundary(text, i, autolink_boundaries)
         {
-            if let Some(end) = scan_gfm_url_body(text, i + 4, true) {
-                if let Some(trimmed) = trim_gfm_url(&text[i..end]) {
+            if let Some(end) = scan_gfm_url_body(text, i + 4, true, autolink_boundaries) {
+                if let Some(trimmed) =
+                    trim_gfm_url(&text[i..end], !autolink_boundaries, !autolink_boundaries)
+                {
                     let link_end = i + trimmed.len();
                     spans.push((i, link_end, GfmLinkKind::Www));
                     last_emit = link_end;
@@ -1731,9 +2304,11 @@ fn find_gfm_autolink_spans(text: &str) -> Option<Vec<(usize, usize, GfmLinkKind)
         } else {
             0
         };
-        if scheme_len > 0 && (i == 0 || is_autolink_boundary(bytes[i - 1])) {
-            if let Some(end) = scan_gfm_url_body(text, i + scheme_len, false) {
-                if let Some(trimmed) = trim_gfm_url(&text[i..end]) {
+        if scheme_len > 0 && is_url_start_boundary(text, i, autolink_boundaries) {
+            if let Some(end) = scan_gfm_url_body(text, i + scheme_len, false, autolink_boundaries) {
+                if let Some(trimmed) =
+                    trim_gfm_url(&text[i..end], !autolink_boundaries, !autolink_boundaries)
+                {
                     if trimmed.len() > scheme_len {
                         let link_end = i + trimmed.len();
                         spans.push((i, link_end, GfmLinkKind::Scheme));
@@ -1748,8 +2323,16 @@ fn find_gfm_autolink_spans(text: &str) -> Option<Vec<(usize, usize, GfmLinkKind)
         if bytes[i] == b'@' && i > last_emit {
             if let Some((e_start, e_end)) = scan_gfm_email(text, i, last_emit) {
                 spans.push((e_start, e_end, GfmLinkKind::Email));
-                last_emit = e_end;
-                i = e_end;
+                // Issue #4.2: If a separator like `+` directly follows a matched email
+                // (`ops@example.com+admin@example.com`), skip past it so it is not swallowed
+                // into the next email's local part.
+                if e_end < bytes.len() && matches!(bytes[e_end], b'+' | b'.' | b'-' | b'_') {
+                    last_emit = e_end + 1;
+                    i = e_end + 1;
+                } else {
+                    last_emit = e_end;
+                    i = e_end;
+                }
                 continue;
             }
         }
@@ -1769,58 +2352,94 @@ fn is_autolink_boundary(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'(' | b'*' | b'_' | b'~')
 }
 
-fn scan_gfm_url_body(text: &str, domain_start: usize, require_dot: bool) -> Option<usize> {
+fn scan_gfm_url_body(
+    text: &str,
+    domain_start: usize,
+    require_dot: bool,
+    autolink_boundaries: bool,
+) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut i = domain_start;
-    let mut dots = 0usize;
-    let mut seg_len = 0usize;
-    let mut last_seg_has_underscore = false;
-    let mut prev_seg_has_underscore = false;
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b.is_ascii_alphanumeric() || b == b'-' {
-            seg_len += 1;
+    // Issue #9.5: Bracketed IPv6 literal host (e.g. `http://[::1]:5173/`)
+    if autolink_boundaries && !require_dot && i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        let v6_start = i;
+        let mut has_colon = false;
+        while i < bytes.len() && (bytes[i].is_ascii_hexdigit() || bytes[i] == b':') {
+            if bytes[i] == b':' {
+                has_colon = true;
+            }
             i += 1;
-        } else if b == b'_' {
-            seg_len += 1;
-            last_seg_has_underscore = true;
-            i += 1;
-        } else if b == b'.' {
-            if seg_len == 0 {
+        }
+        if !has_colon || i == v6_start || i >= bytes.len() || bytes[i] != b']' {
+            return None;
+        }
+        i += 1; // consume ']'
+    } else {
+        let mut dots = 0usize;
+        let mut seg_len = 0usize;
+        let mut last_seg_has_underscore = false;
+        let mut prev_seg_has_underscore = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_alphanumeric() || b == b'-' {
+                seg_len += 1;
+                i += 1;
+            } else if b == b'_' {
+                seg_len += 1;
+                last_seg_has_underscore = true;
+                i += 1;
+            } else if b == b'.' {
+                if seg_len == 0 {
+                    break;
+                }
+                dots += 1;
+                prev_seg_has_underscore = last_seg_has_underscore;
+                last_seg_has_underscore = false;
+                seg_len = 0;
+                i += 1;
+            } else {
                 break;
             }
-            dots += 1;
-            prev_seg_has_underscore = last_seg_has_underscore;
-            last_seg_has_underscore = false;
-            seg_len = 0;
-            i += 1;
-        } else {
-            break;
+        }
+
+        if seg_len == 0 && i > domain_start && bytes[i - 1] == b'.' {
+            dots = dots.saturating_sub(1);
+        }
+
+        if (require_dot && dots == 0) || i == domain_start {
+            return None;
+        }
+        if last_seg_has_underscore || prev_seg_has_underscore {
+            return None;
         }
     }
 
-    if seg_len == 0 && i > domain_start && bytes[i - 1] == b'.' {
-        dots = dots.saturating_sub(1);
-    }
-
-    if (require_dot && dots == 0) || i == domain_start {
-        return None;
-    }
-    if last_seg_has_underscore || prev_seg_has_underscore {
-        return None;
-    }
-
     while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'<' {
+        if autolink_boundaries && bytes[i] >= 0x80 {
+            if let Some(ch) = text[i..].chars().next() {
+                if is_script_autolink_boundary(ch) {
+                    break;
+                }
+                i += ch.len_utf8();
+                continue;
+            }
+        }
         i += 1;
     }
     Some(i)
 }
 
-fn trim_gfm_url(mut s: &str) -> Option<&str> {
+fn trim_gfm_url(mut s: &str, trim_underscore: bool, trim_tilde: bool) -> Option<&str> {
     loop {
         let prev_len = s.len();
-        s = s.trim_end_matches(|c| matches!(c, '?' | '!' | '.' | ',' | ':' | '*' | '_' | '~'));
+        s = s.trim_end_matches(|c| {
+            matches!(c, '?' | '!' | '.' | ',' | ':' | '*')
+                || (trim_underscore && c == '_')
+                || (trim_tilde && c == '~')
+        });
         if s.ends_with(')') {
             let opens = s.bytes().filter(|&b| b == b'(').count();
             let closes = s.bytes().filter(|&b| b == b')').count();
@@ -1886,9 +2505,6 @@ fn scan_gfm_email(text: &str, at_pos: usize, min_start: usize) -> Option<(usize,
     }
     let domain = &bytes[at_pos + 1..end];
     if !has_dot || !domain.contains(&b'.') {
-        return None;
-    }
-    if end < bytes.len() && bytes[end] == b'+' {
         return None;
     }
 

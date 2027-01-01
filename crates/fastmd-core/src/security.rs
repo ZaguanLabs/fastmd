@@ -123,6 +123,12 @@ pub fn write_gfm_tagfiltered(raw_html: &str, out: &mut String) {
 
 /// Check if a URL is permitted under the active `SecurityProfile`.
 pub fn is_safe_url(url: &str, profile: SecurityProfile) -> bool {
+    is_safe_url_with_options(url, profile, false)
+}
+
+/// Check if a URL is permitted under the active `SecurityProfile`, optionally allowing
+/// Windows drive paths (`C:\...`) and UNC paths (`\\HOST\Share\...`) when `windows_paths` is true.
+pub fn is_safe_url_with_options(url: &str, profile: SecurityProfile, windows_paths: bool) -> bool {
     if profile == SecurityProfile::UnsafeRaw {
         return true;
     }
@@ -135,8 +141,17 @@ pub fn is_safe_url(url: &str, profile: SecurityProfile) -> bool {
     if trimmed.starts_with('/') || trimmed.starts_with('#') || trimmed.starts_with('?') || trimmed.starts_with('.') {
         return true;
     }
-    // Find scheme prefix before ':', '/', '?', '#'
     let bytes = trimmed.as_bytes();
+    if windows_paths
+        && ((bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/'))
+            || bytes.starts_with(b"\\\\"))
+    {
+        return true;
+    }
+    // Find scheme prefix before ':', '/', '?', '#'
     let mut colon_pos = None;
     for (idx, &b) in bytes.iter().enumerate() {
         match b {
@@ -182,7 +197,17 @@ pub fn evaluate_image_url(
     profile: SecurityProfile,
     policy: &ImagePolicy,
 ) -> ImageDecision {
-    if !is_safe_url(url, profile) {
+    evaluate_image_url_with_options(url, profile, policy, false)
+}
+
+/// Enforce `SecurityProfile` + `ImagePolicy`, optionally allowing Windows drive/UNC paths.
+pub fn evaluate_image_url_with_options(
+    url: &str,
+    profile: SecurityProfile,
+    policy: &ImagePolicy,
+    windows_paths: bool,
+) -> ImageDecision {
+    if !is_safe_url_with_options(url, profile, windows_paths) {
         return ImageDecision::Block;
     }
     if profile == SecurityProfile::UnsafeRaw {

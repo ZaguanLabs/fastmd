@@ -24,8 +24,14 @@ pub struct StreamSession {
     pending_cr: bool,
     /// Current incomplete line (no `\n` received yet).
     partial_line: String,
-    /// Total normalized bytes ingested so far (enforces `Limits::max_input_bytes`).
+    /// Total input bytes accepted so far (enforces `Limits::max_input_bytes`).
     total_bytes: u32,
+    /// Current UTF-8 byte offset in the input stream for `source_positions` & `open_block_start`.
+    consumed_bytes: u32,
+    /// UTF-8 byte offset where `partial_line` started.
+    partial_line_start: u32,
+    /// Raw UTF-8 byte length accumulated into `partial_line`.
+    partial_line_raw_len: u32,
 }
 
 impl StreamSession {
@@ -37,6 +43,9 @@ impl StreamSession {
             pending_cr: false,
             partial_line: String::new(),
             total_bytes: 0,
+            consumed_bytes: 0,
+            partial_line_start: 0,
+            partial_line_raw_len: 0,
         }
     }
 
@@ -153,6 +162,23 @@ impl StreamSession {
         &self.partial_line
     }
 
+    /// Return the UTF-8 byte offset where the current open top-level block began,
+    /// or `None` when no top-level block is currently open (Issue #8.3).
+    #[inline]
+    pub fn open_block_start(&self) -> Option<u32> {
+        if self.engine.finished {
+            return None;
+        }
+        if self.engine.open_stack.len() > 1 {
+            let top_idx = self.engine.open_stack[1];
+            return Some(self.engine.blocks[top_idx].source_start);
+        }
+        if !self.partial_line.trim().is_empty() {
+            return Some(self.partial_line_start);
+        }
+        None
+    }
+
     /// Complete the stream: flush any trailing incomplete UTF-8 or partial line and finalize all open blocks.
     pub fn finish(&mut self) -> Vec<BlockDelta> {
         if self.engine.finished {
@@ -161,38 +187,54 @@ impl StreamSession {
         self.engine.deltas.clear();
 
         if self.utf8_tail_len > 0 {
+            let tail_len = self.utf8_tail_len as u32;
             self.utf8_tail_len = 0;
             self.partial_line.push('\u{FFFD}');
+            self.partial_line_raw_len = self.partial_line_raw_len.saturating_add(tail_len);
+            self.consumed_bytes = self.consumed_bytes.saturating_add(tail_len);
         }
         if self.pending_cr {
             self.pending_cr = false;
+            let line_start = self.partial_line_start;
+            let line_end = line_start.saturating_add(self.partial_line_raw_len);
             let line = core::mem::take(&mut self.partial_line);
-            self.engine.feed_line(&line);
+            self.engine.feed_line_with_span(&line, line_start, line_end);
             self.partial_line = line;
             self.partial_line.clear();
+            self.partial_line_raw_len = 0;
+            self.partial_line_start = self.consumed_bytes;
         }
         if !self.partial_line.is_empty() {
+            let line_start = self.partial_line_start;
+            let line_end = line_start.saturating_add(self.partial_line_raw_len);
             let line = core::mem::take(&mut self.partial_line);
-            self.engine.feed_line(&line);
+            self.engine.feed_line_with_span(&line, line_start, line_end);
             self.partial_line = line;
             self.partial_line.clear();
+            self.partial_line_raw_len = 0;
+            self.partial_line_start = self.consumed_bytes;
         }
         self.engine.finish();
         core::mem::take(&mut self.engine.deltas)
     }
 
     /// Ingest validated UTF-8 text, normalizing `\r\n`, bare `\r`, and `\0` -> `U+FFFD`,
-    /// and feeding each complete line to `BlockEngine::feed_line`.
+    /// and feeding each complete line with exact UTF-8 byte offsets to `BlockEngine`.
     fn ingest_str(&mut self, mut s: &str) {
         if self.pending_cr {
             self.pending_cr = false;
+            let line_start = self.partial_line_start;
+            let line_end = line_start.saturating_add(self.partial_line_raw_len);
             if let Some(rest) = s.strip_prefix('\n') {
                 s = rest;
+                self.consumed_bytes = self.consumed_bytes.saturating_add(1);
             }
             let line = core::mem::take(&mut self.partial_line);
-            self.engine.feed_line(&line);
+            self.engine.feed_line_with_span(&line, line_start, line_end);
             self.partial_line = line;
             self.partial_line.clear();
+            self.partial_line_raw_len = 0;
+            self.partial_line_start = self.consumed_bytes;
         }
 
         let bytes = s.as_bytes();
@@ -203,19 +245,31 @@ impl StreamSession {
             while pos < bytes.len() {
                 if let Some(rel) = find_byte(&bytes[pos..], b'\n') {
                     let nl = pos + rel;
+                    let seg_len = (nl - pos) as u32;
+                    let line_start = self.partial_line_start;
+                    let line_end = line_start
+                        .saturating_add(self.partial_line_raw_len)
+                        .saturating_add(seg_len);
                     if self.partial_line.is_empty() {
                         // Zero-copy direct line feed!
-                        self.engine.feed_line(&s[pos..nl]);
+                        self.engine
+                            .feed_line_with_span(&s[pos..nl], line_start, line_end);
                     } else {
                         self.partial_line.push_str(&s[pos..nl]);
                         let line = core::mem::take(&mut self.partial_line);
-                        self.engine.feed_line(&line);
+                        self.engine.feed_line_with_span(&line, line_start, line_end);
                         self.partial_line = line;
                         self.partial_line.clear();
                     }
+                    self.partial_line_raw_len = 0;
+                    self.consumed_bytes = line_end.saturating_add(1);
+                    self.partial_line_start = self.consumed_bytes;
                     pos = nl + 1;
                 } else {
                     self.partial_line.push_str(&s[pos..]);
+                    let rem_len = (bytes.len() - pos) as u32;
+                    self.partial_line_raw_len = self.partial_line_raw_len.saturating_add(rem_len);
+                    self.consumed_bytes = self.consumed_bytes.saturating_add(rem_len);
                     break;
                 }
             }
@@ -230,33 +284,57 @@ impl StreamSession {
                 0 => {
                     self.partial_line.push_str(&s[seg_start..i]);
                     self.partial_line.push('\u{FFFD}');
+                    let delta = (i - seg_start + 1) as u32;
+                    self.partial_line_raw_len = self.partial_line_raw_len.saturating_add(delta);
+                    self.consumed_bytes = self.consumed_bytes.saturating_add(delta);
                     i += 1;
                     seg_start = i;
                 }
                 b'\n' => {
                     self.partial_line.push_str(&s[seg_start..i]);
+                    let delta = (i - seg_start) as u32;
+                    let line_start = self.partial_line_start;
+                    let line_end = line_start
+                        .saturating_add(self.partial_line_raw_len)
+                        .saturating_add(delta);
                     let line = core::mem::take(&mut self.partial_line);
-                    self.engine.feed_line(&line);
+                    self.engine.feed_line_with_span(&line, line_start, line_end);
                     self.partial_line = line;
                     self.partial_line.clear();
+                    self.partial_line_raw_len = 0;
+                    self.consumed_bytes = line_end.saturating_add(1);
+                    self.partial_line_start = self.consumed_bytes;
                     i += 1;
                     seg_start = i;
                 }
                 b'\r' => {
                     self.partial_line.push_str(&s[seg_start..i]);
+                    let delta = (i - seg_start) as u32;
                     if i + 1 < bytes.len() {
+                        let line_start = self.partial_line_start;
+                        let line_end = line_start
+                            .saturating_add(self.partial_line_raw_len)
+                            .saturating_add(delta);
                         let line = core::mem::take(&mut self.partial_line);
-                        self.engine.feed_line(&line);
+                        self.engine.feed_line_with_span(&line, line_start, line_end);
                         self.partial_line = line;
                         self.partial_line.clear();
+                        self.partial_line_raw_len = 0;
                         if bytes[i + 1] == b'\n' {
+                            self.consumed_bytes = line_end.saturating_add(2);
                             i += 2;
                         } else {
+                            self.consumed_bytes = line_end.saturating_add(1);
                             i += 1;
                         }
+                        self.partial_line_start = self.consumed_bytes;
                         seg_start = i;
                     } else {
                         // '\r' at exact end of chunk: wait for next chunk to check for '\n'
+                        self.partial_line_raw_len =
+                            self.partial_line_raw_len.saturating_add(delta);
+                        self.consumed_bytes =
+                            self.consumed_bytes.saturating_add(delta).saturating_add(1);
                         self.pending_cr = true;
                         i += 1;
                         seg_start = i;
@@ -267,6 +345,9 @@ impl StreamSession {
         }
         if seg_start < bytes.len() {
             self.partial_line.push_str(&s[seg_start..]);
+            let rem = (bytes.len() - seg_start) as u32;
+            self.partial_line_raw_len = self.partial_line_raw_len.saturating_add(rem);
+            self.consumed_bytes = self.consumed_bytes.saturating_add(rem);
         }
     }
 }
@@ -296,6 +377,9 @@ pub fn parse_document(input: &str, options: Options) -> BlockEngine {
         pending_cr: false,
         partial_line: String::new(),
         total_bytes: 0,
+        consumed_bytes: 0,
+        partial_line_start: 0,
+        partial_line_raw_len: 0,
     };
     session.push_str(input);
     session.finish();

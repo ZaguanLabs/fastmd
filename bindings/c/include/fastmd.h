@@ -35,6 +35,19 @@ extern "C" {
 #define FMD_FLAG_BLOCK_EXTERNAL_IMAGES (1u << 4)
 #define FMD_FLAG_EXTERNAL_LINK_REL     (1u << 5)
 #define FMD_FLAG_NO_BLOCK_IDS          (1u << 6)
+#define FMD_FLAG_GFM_FOOTNOTES         (1u << 7)
+#define FMD_FLAG_MATH_FENCES           (1u << 8)
+#define FMD_FLAG_MATHML_ARIA_LABEL     (1u << 9)
+#define FMD_FLAG_REQUIRE_CLOSED_MATH   (1u << 10)
+#define FMD_FLAG_SOURCE_POSITIONS      (1u << 11)
+#define FMD_FLAG_CJK_FRIENDLY          (1u << 12)
+#define FMD_FLAG_NO_SINGLE_TILDE       (1u << 13)
+#define FMD_FLAG_WINDOWS_PATHS         (1u << 14)
+#define FMD_FLAG_AUTOLINK_BOUNDARIES   (1u << 15)
+#define FMD_FLAG_LEADING_WHITESPACE    (1u << 16)
+#define FMD_FLAG_CODE_META             (1u << 17)
+#define FMD_FLAG_ESCAPE_HTML           (1u << 18)
+#define FMD_FLAG_SKIP_HTML             (1u << 19)
 
 /* FMD1 Wire Op Kinds */
 #define FMD_OP_APPEND_BLOCK         0u
@@ -103,6 +116,12 @@ FmdSlice fmd_html_session_push(FmdHtmlSession *sess, const uint8_t *ptr, size_t 
 
 /* Finalize the session; returns final borrowed FMD1 binary wire slice. */
 FmdSlice fmd_html_session_finish(FmdHtmlSession *sess);
+
+/* Return UTF-8 byte offset where current open top-level block began, or UINT32_MAX if none. */
+uint32_t fmd_html_session_open_block_start(FmdHtmlSession *sess);
+
+/* Configure comma-separated allowlisted directive names on an open session. */
+void fmd_html_session_set_directives(FmdHtmlSession *sess, const uint8_t *ptr, size_t len);
 
 /* Free a session created by fmd_html_session_new*. */
 void fmd_html_session_free(FmdHtmlSession *sess);

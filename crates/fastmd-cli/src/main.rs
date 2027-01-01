@@ -106,6 +106,20 @@ fn run_render(args: &[String]) {
     let mut soft_break_as_br = false;
     let mut heading_ids = false;
     let mut block_external_images = false;
+    let mut gfm_footnotes = false;
+    let mut math_fences = false;
+    let mut mathml_aria_label = false;
+    let mut require_closed_math = false;
+    let mut source_positions = false;
+    let mut cjk_friendly = false;
+    let mut single_tilde_strikethrough = true;
+    let mut windows_paths = false;
+    let mut autolink_boundaries = false;
+    let mut leading_whitespace = false;
+    let mut directives: Vec<String> = Vec::new();
+    let mut code_meta = false;
+    let mut escape_html = false;
+    let mut skip_html = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -118,6 +132,28 @@ fn run_render(args: &[String]) {
             "--breaks" => soft_break_as_br = true,
             "--heading-ids" => heading_ids = true,
             "--block-external-images" => block_external_images = true,
+            "--gfm-footnotes" => gfm_footnotes = true,
+            "--math-fences" => math_fences = true,
+            "--mathml-aria" => mathml_aria_label = true,
+            "--require-closed-math" => require_closed_math = true,
+            "--sourcepos" => source_positions = true,
+            "--cjk-friendly" => cjk_friendly = true,
+            "--no-single-tilde" => single_tilde_strikethrough = false,
+            "--windows-paths" => windows_paths = true,
+            "--autolink-boundaries" => autolink_boundaries = true,
+            "--leading-whitespace" => leading_whitespace = true,
+            "--code-meta" => code_meta = true,
+            "--escape-html" => escape_html = true,
+            "--skip-html" => skip_html = true,
+            "--directives" if i + 1 < args.len() => {
+                i += 1;
+                directives = args[i]
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .collect();
+            }
             "--preset" if i + 1 < args.len() => {
                 i += 1;
                 preset = match args[i].as_str() {
@@ -141,6 +177,14 @@ fn run_render(args: &[String]) {
     if block_external_images {
         opts.image_policy = ImagePolicy::BlockExternal;
     }
+    opts.require_closed_math = require_closed_math;
+    opts.source_positions = source_positions;
+    opts.cjk_friendly = cjk_friendly;
+    opts.single_tilde_strikethrough = single_tilde_strikethrough;
+    opts.windows_paths = windows_paths;
+    opts.autolink_boundaries = autolink_boundaries;
+    opts.leading_whitespace = leading_whitespace;
+    opts.directives = directives;
 
     if mode_html {
         let mut h = HtmlRenderOptions::default();
@@ -148,6 +192,13 @@ fn run_render(args: &[String]) {
         h.render_mathml = mathml;
         h.soft_break_as_br = soft_break_as_br;
         h.heading_ids = heading_ids;
+        h.gfm_footnotes = gfm_footnotes;
+        h.math_fences = math_fences;
+        h.mathml_aria_label = mathml_aria_label;
+        h.source_positions = source_positions;
+        h.code_meta = code_meta;
+        h.escape_html = escape_html;
+        h.skip_html = skip_html;
         print!("{}", render_to_html_with_options(&input, &opts, &h));
     } else {
         print!("{}", render_to_ansi(&input, &opts, width, &TermTheme::dark()));

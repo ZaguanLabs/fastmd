@@ -2,7 +2,10 @@
 //! `StrictEventual` reverse-dependency tracking.
 
 use crate::ir::BlockId;
-use crate::util::{is_ascii_punctuation, normalize_label, unescape_string};
+use crate::util::{
+    decode_entities_only, is_ascii_punctuation, is_windows_path_str, normalize_label,
+    unescape_string,
+};
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -182,6 +185,14 @@ pub fn parse_link_title(bytes: &[u8]) -> Option<(&[u8], usize)> {
 /// Try to parse one link reference definition at the beginning of `text` (CommonMark §4.7).
 /// Returns `(normalized_label, RefDef, bytes_consumed)` if valid.
 pub fn parse_link_ref_def(text: &str) -> Option<(String, RefDef, usize)> {
+    parse_link_ref_def_with_options(text, false)
+}
+
+/// Same as `parse_link_ref_def`, optionally preserving backslashes in Windows drive/UNC destinations.
+pub fn parse_link_ref_def_with_options(
+    text: &str,
+    windows_paths: bool,
+) -> Option<(String, RefDef, usize)> {
     let bytes = text.as_bytes();
     let mut i = 0;
 
@@ -280,7 +291,11 @@ pub fn parse_link_ref_def(text: &str) -> Option<(String, RefDef, usize)> {
     if norm_label.is_empty() {
         return None;
     }
-    let destination = unescape_string(dest_str);
+    let destination = if windows_paths && is_windows_path_str(dest_str) {
+        decode_entities_only(dest_str)
+    } else {
+        unescape_string(dest_str)
+    };
 
     Some((
         norm_label,

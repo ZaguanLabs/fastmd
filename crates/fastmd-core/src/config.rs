@@ -178,6 +178,26 @@ pub struct Options {
     pub limits: Limits,
     pub semantic_tags: Vec<SemanticTagConfig>,
     pub diagram_langs: Vec<String>,
+    /// Track UTF-8 byte source positions `(source_start, source_end)` on blocks and inline nodes.
+    pub source_positions: bool,
+    /// Allow `*`/`**` emphasis and `~`/`~~` strikethrough to close next to CJK punctuation (remark-cjk-friendly).
+    pub cjk_friendly: bool,
+    /// Allow single-tilde `~x~` strikethrough (default `true`; set `false` so `~/a and ~/b` stays literal).
+    pub single_tilde_strikethrough: bool,
+    /// Preserve literal backslashes inside Windows drive (`C:\...`) and UNC (`\\HOST\Share`) paths
+    /// and leave bare `%` unencoded in URLs.
+    pub windows_paths: bool,
+    /// End bare ASCII URLs before CJK/Arabic punctuation, support bracketed IPv6 hosts (`http://[::1]:5173/`),
+    /// and preserve trailing `_`/`~` when not closing an active emphasis/strikethrough opener.
+    pub autolink_boundaries: bool,
+    /// Preserve leading spaces on paragraph lines as `<span data-leading-whitespace="">...</span>`.
+    pub leading_whitespace: bool,
+    /// Maximum leading-space indent captured when `leading_whitespace` is enabled (default `3`).
+    pub leading_whitespace_indent: usize,
+    /// Allowlisted remark-style leaf (`::name[label]{attrs}`) and text (`:name[label]{attrs}`) directives.
+    pub directives: Vec<String>,
+    /// Demote unclosed `$$`/`\[` math blocks back to literal paragraphs on `finish()`.
+    pub require_closed_math: bool,
 }
 
 impl Default for Options {
@@ -188,37 +208,47 @@ impl Default for Options {
 
 impl Options {
     pub fn from_preset(preset: Preset) -> Self {
+        let base = |extensions, provisional_mode, security, semantic_tags, diagram_langs| Self {
+            extensions,
+            streaming_policy: StreamingPolicy::StrictEventual,
+            provisional_mode,
+            security,
+            image_policy: ImagePolicy::AllowAll,
+            limits: Limits::default(),
+            semantic_tags,
+            diagram_langs,
+            source_positions: false,
+            cjk_friendly: false,
+            single_tilde_strikethrough: true,
+            windows_paths: false,
+            autolink_boundaries: false,
+            leading_whitespace: false,
+            leading_whitespace_indent: 3,
+            directives: Vec::new(),
+            require_closed_math: false,
+        };
         match preset {
-            Preset::CommonMark => Self {
-                extensions: Extensions::NONE,
-                streaming_policy: StreamingPolicy::StrictEventual,
-                provisional_mode: ProvisionalMode::StrictRaw,
-                security: SecurityProfile::UnsafeRaw,
-                image_policy: ImagePolicy::AllowAll,
-                limits: Limits::default(),
-                semantic_tags: Vec::new(),
-                diagram_langs: Vec::new(),
-            },
-            Preset::Gfm => Self {
-                extensions: Extensions::GFM,
-                streaming_policy: StreamingPolicy::StrictEventual,
-                provisional_mode: ProvisionalMode::StrictRaw,
-                security: SecurityProfile::UnsafeRaw,
-                image_policy: ImagePolicy::AllowAll,
-                limits: Limits::default(),
-                semantic_tags: Vec::new(),
-                diagram_langs: Vec::new(),
-            },
-            Preset::Ai => Self {
-                extensions: Extensions::AI,
-                streaming_policy: StreamingPolicy::StrictEventual,
-                provisional_mode: ProvisionalMode::SmartHeal,
-                security: SecurityProfile::StrictAi,
-                image_policy: ImagePolicy::AllowAll,
-                limits: Limits::default(),
-                semantic_tags: default_semantic_tags(),
-                diagram_langs: default_diagram_langs(),
-            },
+            Preset::CommonMark => base(
+                Extensions::NONE,
+                ProvisionalMode::StrictRaw,
+                SecurityProfile::UnsafeRaw,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Preset::Gfm => base(
+                Extensions::GFM,
+                ProvisionalMode::StrictRaw,
+                SecurityProfile::UnsafeRaw,
+                Vec::new(),
+                Vec::new(),
+            ),
+            Preset::Ai => base(
+                Extensions::AI,
+                ProvisionalMode::SmartHeal,
+                SecurityProfile::StrictAi,
+                default_semantic_tags(),
+                default_diagram_langs(),
+            ),
         }
     }
 }

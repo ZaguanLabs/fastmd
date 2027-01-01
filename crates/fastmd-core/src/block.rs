@@ -5,10 +5,10 @@
 
 use crate::config::{Extensions, Options, SemanticTagMode};
 use crate::ir::{AlertKind, Alignment, BlockId, FenceKind, ListKind};
-use crate::refdef::{RefIndex, parse_link_ref_def};
+use crate::refdef::{RefIndex, parse_link_ref_def_with_options};
 use crate::util::{
-    is_html_block_type6_tag, scan_html_closing_tag, scan_html_open_tag,
-    starts_with_ignore_ascii_case, unescape_string,
+    is_html_block_type6_tag, normalize_label, parse_directive_attrs, scan_html_closing_tag,
+    scan_html_open_tag, starts_with_ignore_ascii_case, unescape_string,
 };
 use alloc::string::String;
 use alloc::vec;
@@ -30,6 +30,10 @@ pub struct BlockNode {
     pub open: bool,
     pub last_line_blank: bool,
     pub revision: u32,
+    /// UTF-8 byte offset in the source document where this block started.
+    pub source_start: u32,
+    /// Exclusive UTF-8 byte offset in the source document where this block ended.
+    pub source_end: u32,
     pub data: BlockData,
 }
 
@@ -52,14 +56,22 @@ pub enum BlockData {
         padding: usize,
         started_blank: bool,
         task_checked: Option<bool>,
+        /// Extra spaces/tabs after the single space following `[x]` / `[ ]` (Issue #9.10).
+        task_extra_ws: String,
     },
     Paragraph {
         content: String,
+        /// Per-line leading space counts (only populated when `Options::leading_whitespace` is true).
+        line_leading_spaces: Vec<u16>,
+        /// Per-line `(content_byte_offset, doc_byte_offset)` mapping (only when `Options::source_positions` is true).
+        line_source_offsets: Vec<(u32, u32)>,
     },
     Heading {
         level: u8,
         content: String,
         is_setext: bool,
+        /// Document UTF-8 byte offset where `content` starts (for inline `data-sourcepos`).
+        content_source_start: u32,
     },
     ThematicBreak,
     FencedCode {
@@ -91,6 +103,10 @@ pub enum BlockData {
     MathBlock {
         delim: MathBlockDelim,
         content: String,
+        /// Original opening delimiter line (used if demoted to Paragraph under `require_closed_math`).
+        raw_opening: String,
+        /// Bytes of `content` originating from the opening line (including its `\n` if any).
+        opening_body_len: usize,
         closed: bool,
     },
     SemanticBlock {
@@ -102,6 +118,11 @@ pub enum BlockData {
     },
     FootnoteDef {
         label: String,
+    },
+    Directive {
+        name: String,
+        label: String,
+        attrs: Vec<(String, String)>,
     },
 }
 
@@ -299,6 +320,9 @@ pub struct BlockEngine {
     pub deltas: Vec<BlockDelta>,
     pub emit_deltas: bool,
     next_stable_id: u32,
+    cur_line_start: u32,
+    cur_line_end: u32,
+    fallback_cursor: u32,
     pub finished: bool,
 }
 
@@ -317,6 +341,8 @@ impl BlockEngine {
             open: true,
             last_line_blank: false,
             revision: 0,
+            source_start: 0,
+            source_end: 0,
             data: BlockData::Document,
         });
         Self {
@@ -328,6 +354,9 @@ impl BlockEngine {
             deltas: Vec::new(),
             emit_deltas,
             next_stable_id: 1,
+            cur_line_start: 0,
+            cur_line_end: 0,
+            fallback_cursor: 0,
             finished: false,
         }
     }
@@ -345,6 +374,25 @@ impl BlockEngine {
     }
 
     #[inline]
+    fn extend_open_source_end(&mut self, end: u32) {
+        for &idx in &self.open_stack[1..] {
+            if end > self.blocks[idx].source_end {
+                self.blocks[idx].source_end = end;
+            }
+        }
+    }
+
+    #[inline]
+    fn extend_ancestors_source_end(&mut self, mut idx: usize, end: u32) {
+        while idx != 0 {
+            if end > self.blocks[idx].source_end {
+                self.blocks[idx].source_end = end;
+            }
+            idx = self.blocks[idx].parent;
+        }
+    }
+
+    #[inline]
     fn alloc_block(&mut self, parent: usize, data: BlockData) -> usize {
         let idx = self.blocks.len();
         let stable_id = if parent == 0 {
@@ -354,6 +402,8 @@ impl BlockEngine {
         } else {
             self.blocks[parent].stable_id
         };
+        let s_start = self.cur_line_start;
+        let s_end = self.cur_line_end;
         self.blocks.push(BlockNode {
             idx,
             stable_id,
@@ -362,9 +412,12 @@ impl BlockEngine {
             open: true,
             last_line_blank: false,
             revision: 1,
+            source_start: s_start,
+            source_end: s_end,
             data,
         });
         self.blocks[parent].children.push(idx);
+        self.extend_ancestors_source_end(parent, s_end);
         if parent == 0 {
             self.push_delta(BlockDelta::Created(idx));
         } else {
@@ -397,9 +450,19 @@ impl BlockEngine {
 
     /// Process a single normalized line (without trailing `\n`).
     pub fn feed_line(&mut self, line: &str) {
+        let start = self.fallback_cursor;
+        let end = start.saturating_add(line.len() as u32);
+        self.fallback_cursor = end.saturating_add(1);
+        self.feed_line_with_span(line, start, end);
+    }
+
+    /// Process a single normalized line with explicit UTF-8 byte offsets `[line_start, line_end)` in the source stream.
+    pub fn feed_line_with_span(&mut self, line: &str, line_start: u32, line_end: u32) {
         if self.finished {
             return;
         }
+        self.cur_line_start = line_start;
+        self.cur_line_end = line_end;
 
         let mut cur = LineCursor::new(line);
 
@@ -493,6 +556,7 @@ impl BlockEngine {
                             *closed = true;
                         }
                         self.blocks[blk_idx].last_line_blank = false;
+                        self.extend_ancestors_source_end(blk_idx, self.cur_line_end);
                         self.close_unmatched(matched_depth);
                         return;
                     }
@@ -516,6 +580,7 @@ impl BlockEngine {
                             *closed = true;
                         }
                         self.blocks[blk_idx].last_line_blank = false;
+                        self.extend_ancestors_source_end(blk_idx, self.cur_line_end);
                         self.close_unmatched(matched_depth);
                         return;
                     }
@@ -536,6 +601,7 @@ impl BlockEngine {
                             *closed = true;
                         }
                         self.blocks[blk_idx].last_line_blank = false;
+                        self.extend_ancestors_source_end(blk_idx, self.cur_line_end);
                         self.close_unmatched(matched_depth);
                         return;
                     }
@@ -557,7 +623,10 @@ impl BlockEngine {
                     }
                     matched_depth += 1;
                 }
-                BlockData::Document | BlockData::Heading { .. } | BlockData::ThematicBreak => {
+                BlockData::Document
+                | BlockData::Heading { .. }
+                | BlockData::ThematicBreak
+                | BlockData::Directive { .. } => {
                     break;
                 }
             }
@@ -614,7 +683,12 @@ impl BlockEngine {
             let max_depth_hit = self.open_stack.len() >= self.options.limits.max_nesting_depth as usize;
 
             // --- Indented code block (only if NOT interrupting a paragraph/table) ---
-            if indent >= 4 {
+            let code_indent_threshold = if self.options.leading_whitespace {
+                self.options.leading_whitespace_indent.max(3) + 1
+            } else {
+                4
+            };
+            if indent >= code_indent_threshold {
                 if !(!closed_unmatched && (old_tip_is_paragraph || old_tip_is_table)) && !is_blank {
                     if !closed_unmatched {
                         self.close_unmatched(non_list_interrupt_depth);
@@ -631,6 +705,10 @@ impl BlockEngine {
                     self.open_stack.push(blk);
                     container_idx = blk;
                 }
+                break;
+            }
+            if indent >= 4 {
+                // Allowed leading whitespace paragraph indent (when `leading_whitespace_indent > 3`)
                 break;
             }
 
@@ -667,17 +745,21 @@ impl BlockEngine {
 
             // 2. ATX Heading (`#`)
             if first == b'#' {
-                if let Some((level, heading_text)) = parse_atx_heading(rest) {
+                if let Some((level, heading_text, content_off_in_rest)) = parse_atx_heading(rest) {
                     if !closed_unmatched {
                         self.close_unmatched(non_list_interrupt_depth);
                         container_idx = *self.open_stack.last().unwrap();
                     }
+                    let content_source_start = self
+                        .cur_line_start
+                        .saturating_add((next_pos + content_off_in_rest) as u32);
                     let blk = self.alloc_block(
                         container_idx,
                         BlockData::Heading {
                             level,
                             content: String::from(heading_text),
                             is_setext: false,
+                            content_source_start,
                         },
                     );
                     self.blocks[blk].open = false;
@@ -733,21 +815,56 @@ impl BlockEngine {
                         self.close_unmatched(non_list_interrupt_depth);
                         container_idx = *self.open_stack.last().unwrap();
                     }
+                    let mut content = String::from(inline_content);
+                    let opening_body_len = if !single_line_closed && !content.is_empty() {
+                        content.push('\n');
+                        content.len()
+                    } else {
+                        0
+                    };
+                    let raw_opening = if !single_line_closed && self.options.require_closed_math {
+                        String::from(rest)
+                    } else {
+                        String::new()
+                    };
                     let blk = self.alloc_block(
                         container_idx,
                         BlockData::MathBlock {
                             delim,
-                            content: String::from(inline_content),
+                            content,
+                            raw_opening,
+                            opening_body_len,
                             closed: single_line_closed,
                         },
                     );
                     if single_line_closed {
                         self.blocks[blk].open = false;
                         if self.blocks[blk].parent == 0 {
-                            self.deltas.push(BlockDelta::Sealed(blk));
+                            self.push_delta(BlockDelta::Sealed(blk));
                         }
                     } else {
                         self.open_stack.push(blk);
+                    }
+                    return;
+                }
+            }
+
+            // 4b. Opt-in Allowlisted Leaf Directive (`::name[label]{attrs}`)
+            if first == b':' && !self.options.directives.is_empty() {
+                if let Some((name, label, attrs)) =
+                    parse_leaf_directive(rest, &self.options.directives)
+                {
+                    if !closed_unmatched {
+                        self.close_unmatched(non_list_interrupt_depth);
+                        container_idx = *self.open_stack.last().unwrap();
+                    }
+                    let blk = self.alloc_block(
+                        container_idx,
+                        BlockData::Directive { name, label, attrs },
+                    );
+                    self.blocks[blk].open = false;
+                    if self.blocks[blk].parent == 0 {
+                        self.push_delta(BlockDelta::Sealed(blk));
                     }
                     return;
                 }
@@ -779,7 +896,7 @@ impl BlockEngine {
                     if self_closed {
                         self.blocks[blk].open = false;
                         if self.blocks[blk].parent == 0 {
-                            self.deltas.push(BlockDelta::Sealed(blk));
+                            self.push_delta(BlockDelta::Sealed(blk));
                         }
                     } else {
                         self.open_stack.push(blk);
@@ -819,10 +936,19 @@ impl BlockEngine {
                     let remaining_non_empty = self.extract_paragraph_refdefs(old_tip);
                     if remaining_non_empty {
                         // Convert Paragraph into Heading!
-                        let content = match &mut self.blocks[old_tip].data {
-                            BlockData::Paragraph { content } => {
+                        let fallback_start = self.blocks[old_tip].source_start;
+                        let (content, content_source_start) = match &self.blocks[old_tip].data {
+                            BlockData::Paragraph {
+                                content,
+                                line_source_offsets,
+                                ..
+                            } => {
                                 let trimmed = content.trim_end_matches('\n');
-                                String::from(trimmed)
+                                let cstart = line_source_offsets
+                                    .first()
+                                    .map(|&(_, d)| d)
+                                    .unwrap_or(fallback_start);
+                                (String::from(trimmed), cstart)
                             }
                             _ => unreachable!(),
                         };
@@ -830,12 +956,14 @@ impl BlockEngine {
                             level,
                             content,
                             is_setext: true,
+                            content_source_start,
                         };
+                        self.extend_ancestors_source_end(old_tip, self.cur_line_end);
                         self.blocks[old_tip].open = false;
                         self.open_stack.pop();
                         self.mark_top_modified(old_tip);
                         if self.blocks[old_tip].parent == 0 {
-                            self.deltas.push(BlockDelta::Sealed(old_tip));
+                            self.push_delta(BlockDelta::Sealed(old_tip));
                         }
                         return;
                     } else {
@@ -873,16 +1001,16 @@ impl BlockEngine {
                 let blk = self.alloc_block(container_idx, BlockData::ThematicBreak);
                 self.blocks[blk].open = false;
                 if self.blocks[blk].parent == 0 {
-                    self.deltas.push(BlockDelta::Sealed(blk));
+                    self.push_delta(BlockDelta::Sealed(blk));
                 }
                 return;
             }
 
             // 10. Footnote Definition (`[^label]: ...`)
+            // Allowed to interrupt paragraphs / immediately follow link reference definitions (Issue #3).
             if first == b'['
                 && self.options.extensions.contains(Extensions::FOOTNOTES)
                 && !max_depth_hit
-                && !(!closed_unmatched && all_matched && old_tip_is_paragraph)
             {
                 if let Some((label, after_colon_bytes)) = parse_footnote_def_start(rest) {
                     if !closed_unmatched {
@@ -895,17 +1023,16 @@ impl BlockEngine {
                     if !cur.is_eol() && matches!(cur.bytes[cur.pos], b' ' | b'\t') {
                         cur.advance_cols(1);
                     }
+                    let norm_label = normalize_label(&label);
                     let blk = self.alloc_block(
                         container_idx,
-                        BlockData::FootnoteDef {
-                            label: label.clone(),
-                        },
+                        BlockData::FootnoteDef { label },
                     );
-                    let invalidated = self.refs.resolve_footnote(&label);
+                    let invalidated = self.refs.resolve_footnote(&norm_label);
                     for bid in invalidated {
-                        self.deltas.push(BlockDelta::InvalidatedByRef(bid));
+                        self.push_delta(BlockDelta::InvalidatedByRef(bid));
                     }
-                    self.footnote_defs.entry(label).or_insert(blk);
+                    self.footnote_defs.entry(norm_label).or_insert(blk);
                     self.open_stack.push(blk);
                     container_idx = blk;
                     continue;
@@ -977,6 +1104,7 @@ impl BlockEngine {
                             padding,
                             started_blank: rest_blank,
                             task_checked: None,
+                            task_extra_ws: String::new(),
                         },
                     );
                     self.open_stack.push(item_blk);
@@ -1007,6 +1135,7 @@ impl BlockEngine {
                     cur.push_rest_to(content);
                     content.push('\n');
                     self.blocks[container_idx].last_line_blank = true;
+                    self.extend_open_source_end(self.cur_line_end);
                     self.mark_top_modified(container_idx);
                 }
                 BlockData::FencedCode {
@@ -1026,6 +1155,7 @@ impl BlockEngine {
                         None
                     };
                     self.blocks[container_idx].last_line_blank = false;
+                    self.extend_open_source_end(self.cur_line_end);
                     if let Some(line_idx) = maybe_line_idx {
                         if let Some(top) = self.top_ancestor(container_idx) {
                             self.blocks[top].revision = self.blocks[top].revision.wrapping_add(1);
@@ -1042,6 +1172,7 @@ impl BlockEngine {
                     cur.push_rest_to(content);
                     content.push('\n');
                     self.blocks[container_idx].last_line_blank = false;
+                    self.extend_open_source_end(self.cur_line_end);
                     self.mark_top_modified(container_idx);
                     if html_block_end_condition(htype, line) {
                         let depth = self.open_stack.len() - 1;
@@ -1051,6 +1182,7 @@ impl BlockEngine {
                 BlockData::MathBlock { content, .. } => {
                     content.push('\n');
                     self.blocks[container_idx].last_line_blank = false;
+                    self.extend_open_source_end(self.cur_line_end);
                     self.mark_top_modified(container_idx);
                 }
                 BlockData::SemanticBlock {
@@ -1060,6 +1192,7 @@ impl BlockEngine {
                 } => {
                     content.push('\n');
                     self.blocks[container_idx].last_line_blank = false;
+                    self.extend_open_source_end(self.cur_line_end);
                     self.mark_top_modified(container_idx);
                 }
                 _ => {
@@ -1085,14 +1218,32 @@ impl BlockEngine {
         // Non-blank line!
         // Check for lazy paragraph continuation (CommonMark §5.1 / §5.2):
         if !closed_unmatched && !all_matched && old_tip_is_paragraph {
+            let (lead_indent, _, _, _) = cur.peek_indent();
             cur.advance_to_non_space();
-            if let BlockData::Paragraph { content } = &mut self.blocks[old_tip].data {
+            let doc_off = self.cur_line_start.saturating_add(cur.pos as u32);
+            let record_lw = self.options.leading_whitespace;
+            let lw_cap = self.options.leading_whitespace_indent;
+            let record_sp = self.options.source_positions;
+            if let BlockData::Paragraph {
+                content,
+                line_leading_spaces,
+                line_source_offsets,
+            } = &mut self.blocks[old_tip].data
+            {
                 if !content.is_empty() {
                     content.push('\n');
                 }
+                let content_off = content.len() as u32;
                 cur.push_rest_to(content);
+                if record_lw {
+                    line_leading_spaces.push(lead_indent.min(lw_cap).min(u16::MAX as usize) as u16);
+                }
+                if record_sp {
+                    line_source_offsets.push((content_off, doc_off));
+                }
             }
             self.blocks[old_tip].last_line_blank = false;
+            self.extend_ancestors_source_end(old_tip, self.cur_line_end);
             self.mark_top_modified(old_tip);
             return;
         }
@@ -1115,14 +1266,35 @@ impl BlockEngine {
             }
         }
 
+        let record_lw = self.options.leading_whitespace;
+        let lw_cap = self.options.leading_whitespace_indent;
+        let record_sp = self.options.source_positions;
+        let cur_exts = self.options.extensions;
+        let cur_line_start = self.cur_line_start;
+        let cur_line_end = self.cur_line_end;
+
         // Attach remaining text to `container_idx`
         match &mut self.blocks[container_idx].data {
-            BlockData::Paragraph { content } => {
+            BlockData::Paragraph {
+                content,
+                line_leading_spaces,
+                line_source_offsets,
+            } => {
+                let (lead_indent, _, _, _) = cur.peek_indent();
                 cur.advance_to_non_space();
+                let doc_off = cur_line_start.saturating_add(cur.pos as u32);
                 if !content.is_empty() {
                     content.push('\n');
                 }
+                let content_off = content.len() as u32;
                 cur.push_rest_to(content);
+                if record_lw {
+                    line_leading_spaces.push(lead_indent.min(lw_cap).min(u16::MAX as usize) as u16);
+                }
+                if record_sp {
+                    line_source_offsets.push((content_off, doc_off));
+                }
+                self.extend_open_source_end(cur_line_end);
                 self.mark_top_modified(container_idx);
             }
             BlockData::FencedCode {
@@ -1134,9 +1306,15 @@ impl BlockEngine {
                 cur.push_rest_to(content);
                 let end = content.len() as u32;
                 content.push('\n');
-                if self.emit_deltas {
+                let maybe_line_idx = if self.emit_deltas {
                     let line_idx = line_spans.len();
                     line_spans.push((start, end));
+                    Some(line_idx)
+                } else {
+                    None
+                };
+                self.extend_open_source_end(cur_line_end);
+                if let Some(line_idx) = maybe_line_idx {
                     if let Some(top) = self.top_ancestor(container_idx) {
                         self.blocks[top].revision = self.blocks[top].revision.wrapping_add(1);
                         if top == container_idx {
@@ -1150,6 +1328,7 @@ impl BlockEngine {
             BlockData::IndentedCode { content } => {
                 cur.push_rest_to(content);
                 content.push('\n');
+                self.extend_open_source_end(cur_line_end);
                 self.mark_top_modified(container_idx);
             }
             BlockData::HtmlBlock { html_type, content } => {
@@ -1158,6 +1337,7 @@ impl BlockEngine {
                 cur.push_rest_to(content);
                 let added_slice_has_end = html_block_end_condition(htype, &content[line_start..]);
                 content.push('\n');
+                self.extend_open_source_end(cur_line_end);
                 self.mark_top_modified(container_idx);
                 if added_slice_has_end {
                     let depth = self.open_stack.len() - 1;
@@ -1171,13 +1351,14 @@ impl BlockEngine {
                 let mut row_line = String::new();
                 cur.advance_to_non_space();
                 cur.push_rest_to(&mut row_line);
-                let mut cells = split_table_row(&row_line);
+                let mut cells = split_table_row_with_ext(&row_line, cur_exts);
                 cells.truncate(col_count);
                 while cells.len() < col_count {
                     cells.push(String::new());
                 }
                 let row_idx = rows.len();
                 rows.push(cells);
+                self.extend_open_source_end(cur_line_end);
                 if self.emit_deltas {
                     if let Some(top) = self.top_ancestor(container_idx) {
                         self.blocks[top].revision = self.blocks[top].revision.wrapping_add(1);
@@ -1192,6 +1373,7 @@ impl BlockEngine {
             BlockData::MathBlock { content, .. } => {
                 cur.push_rest_to(content);
                 content.push('\n');
+                self.extend_open_source_end(cur_line_end);
                 self.mark_top_modified(container_idx);
             }
             BlockData::SemanticBlock {
@@ -1201,13 +1383,17 @@ impl BlockEngine {
             } => {
                 cur.push_rest_to(content);
                 content.push('\n');
+                self.extend_open_source_end(cur_line_end);
                 self.mark_top_modified(container_idx);
             }
             _ => {
                 // Container accepts a new Paragraph
+                let (lead_indent, _, _, _) = cur.peek_indent();
                 cur.advance_to_non_space();
+                let mut doc_off = cur_line_start.saturating_add(cur.pos as u32);
                 let mut para_text = String::new();
                 cur.push_rest_to(&mut para_text);
+                let mut is_task_para = false;
 
                 // Check GFM Task List Item marker if first child of a ListItem
                 if self.options.extensions.contains(Extensions::TASK_LISTS)
@@ -1215,18 +1401,56 @@ impl BlockEngine {
                     && self.blocks[container_idx].children.is_empty()
                 {
                     if let Some((checked, skip)) = parse_task_list_marker(&para_text) {
-                        if let BlockData::ListItem { task_checked, .. } =
-                            &mut self.blocks[container_idx].data
+                        // Preserve extra spaces/tabs after `[x] ` (Issue #9.10)
+                        let after_marker = &para_text[skip..];
+                        let extra_len = after_marker
+                            .bytes()
+                            .take_while(|&b| matches!(b, b' ' | b'\t'))
+                            .count();
+                        let extra_ws = if extra_len > 0 {
+                            String::from(&after_marker[..extra_len])
+                        } else {
+                            String::new()
+                        };
+                        if let BlockData::ListItem {
+                            task_checked,
+                            task_extra_ws,
+                            ..
+                        } = &mut self.blocks[container_idx].data
                         {
                             *task_checked = Some(checked);
+                            *task_extra_ws = extra_ws;
                         }
-                        para_text.drain(..skip);
+                        let total_drain = skip + extra_len;
+                        para_text.drain(..total_drain);
+                        doc_off = doc_off.saturating_add(total_drain as u32);
+                        is_task_para = true;
                     }
                 }
 
+                let line_leading_spaces = if record_lw {
+                    let count = if is_task_para {
+                        0
+                    } else {
+                        lead_indent.min(lw_cap).min(u16::MAX as usize) as u16
+                    };
+                    vec![count]
+                } else {
+                    Vec::new()
+                };
+                let line_source_offsets = if record_sp {
+                    vec![(0u32, doc_off)]
+                } else {
+                    Vec::new()
+                };
+
                 let blk = self.alloc_block(
                     container_idx,
-                    BlockData::Paragraph { content: para_text },
+                    BlockData::Paragraph {
+                        content: para_text,
+                        line_leading_spaces,
+                        line_source_offsets,
+                    },
                 );
                 self.open_stack.push(blk);
             }
@@ -1276,6 +1500,39 @@ impl BlockEngine {
                     }
                 }
             }
+            BlockData::MathBlock {
+                content,
+                raw_opening,
+                opening_body_len,
+                closed,
+                ..
+            } => {
+                // Issue #5.2: Opt-in strict mode demotes unclosed MathBlock back to Paragraph.
+                if !*closed && self.options.require_closed_math {
+                    let mut para = core::mem::take(raw_opening);
+                    let rest_body = content
+                        .get(*opening_body_len..)
+                        .unwrap_or("")
+                        .trim_end_matches('\n');
+                    if !rest_body.is_empty() {
+                        if !para.is_empty() {
+                            para.push('\n');
+                        }
+                        para.push_str(rest_body);
+                    }
+                    let line_source_offsets = if self.options.source_positions {
+                        vec![(0, self.blocks[idx].source_start)]
+                    } else {
+                        Vec::new()
+                    };
+                    self.blocks[idx].data = BlockData::Paragraph {
+                        content: para,
+                        line_leading_spaces: Vec::new(),
+                        line_source_offsets,
+                    };
+                    self.mark_top_modified(idx);
+                }
+            }
             BlockData::List { .. } => {
                 let is_tight = self.compute_list_tightness(idx);
                 if let BlockData::List { tight, .. } = &mut self.blocks[idx].data {
@@ -1297,7 +1554,7 @@ impl BlockEngine {
     /// Returns `true` if non-empty paragraph content remains, `false` if entirely consumed.
     fn extract_paragraph_refdefs(&mut self, para_idx: usize) -> bool {
         // Fast path: 99%+ of paragraphs don't begin with `[` (or up to 3 spaces before `[`)
-        if let BlockData::Paragraph { content } = &self.blocks[para_idx].data {
+        if let BlockData::Paragraph { content, .. } = &self.blocks[para_idx].data {
             let b = content.as_bytes();
             if b.is_empty() {
                 return false;
@@ -1311,9 +1568,12 @@ impl BlockEngine {
         let max_defs = self.options.limits.max_link_ref_defs;
         let mut new_defs = Vec::new();
 
-        if let BlockData::Paragraph { content } = &self.blocks[para_idx].data {
+        let win_paths = self.options.windows_paths;
+        if let BlockData::Paragraph { content, .. } = &self.blocks[para_idx].data {
             while consumed < content.len() {
-                if let Some((label, def, len)) = parse_link_ref_def(&content[consumed..]) {
+                if let Some((label, def, len)) =
+                    parse_link_ref_def_with_options(&content[consumed..], win_paths)
+                {
                     new_defs.push((label, def));
                     consumed += len;
                 } else {
@@ -1326,18 +1586,46 @@ impl BlockEngine {
             for (label, def) in new_defs {
                 let invalidated = self.refs.insert(label, def, max_defs);
                 for bid in invalidated {
-                    self.deltas.push(BlockDelta::InvalidatedByRef(bid));
+                    self.push_delta(BlockDelta::InvalidatedByRef(bid));
                 }
             }
-            if let BlockData::Paragraph { content } = &mut self.blocks[para_idx].data {
+            let mut new_source_start = None;
+            if let BlockData::Paragraph {
+                content,
+                line_leading_spaces,
+                line_source_offsets,
+            } = &mut self.blocks[para_idx].data
+            {
+                let consumed_lines = content[..consumed].bytes().filter(|&b| b == b'\n').count();
                 content.drain(..consumed);
+                if !line_leading_spaces.is_empty() {
+                    let drop_n = consumed_lines.min(line_leading_spaces.len());
+                    line_leading_spaces.drain(..drop_n);
+                }
+                if !line_source_offsets.is_empty() {
+                    let c32 = consumed as u32;
+                    line_source_offsets.retain_mut(|(coff, _)| {
+                        if *coff >= c32 {
+                            *coff -= c32;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if let Some(&(_, dstart)) = line_source_offsets.first() {
+                        new_source_start = Some(dstart);
+                    }
+                }
                 let remaining = !content.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'));
+                if let Some(s) = new_source_start {
+                    self.blocks[para_idx].source_start = s;
+                }
                 return remaining;
             }
         }
 
         match &self.blocks[para_idx].data {
-            BlockData::Paragraph { content } => {
+            BlockData::Paragraph { content, .. } => {
                 !content.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n'))
             }
             _ => true,
@@ -1366,18 +1654,30 @@ impl BlockEngine {
         para_idx: usize,
         alignments: Vec<Alignment>,
     ) -> bool {
-        let (prior_text, header_line) = match &self.blocks[para_idx].data {
-            BlockData::Paragraph { content } => {
+        let (prior_text, header_line, header_doc_start) = match &self.blocks[para_idx].data {
+            BlockData::Paragraph {
+                content,
+                line_source_offsets,
+                ..
+            } => {
                 if let Some(nl) = content.rfind('\n') {
-                    (Some(String::from(&content[..nl])), String::from(&content[nl + 1..]))
+                    let hstart = line_source_offsets
+                        .last()
+                        .map(|&(_, d)| d)
+                        .unwrap_or(self.cur_line_start);
+                    (
+                        Some(String::from(&content[..nl])),
+                        String::from(&content[nl + 1..]),
+                        hstart,
+                    )
                 } else {
-                    (None, content.clone())
+                    (None, content.clone(), self.blocks[para_idx].source_start)
                 }
             }
             _ => return false,
         };
 
-        let header_cells = split_table_row(&header_line);
+        let header_cells = split_table_row_with_ext(&header_line, self.options.extensions);
         if header_cells.len() != alignments.len() {
             return false;
         }
@@ -1385,8 +1685,19 @@ impl BlockEngine {
         if let Some(prior) = prior_text {
             // Split paragraph: earlier lines stay as a finalized Paragraph, header + delim become Table!
             let parent = self.blocks[para_idx].parent;
-            if let BlockData::Paragraph { content } = &mut self.blocks[para_idx].data {
+            if let BlockData::Paragraph {
+                content,
+                line_leading_spaces,
+                line_source_offsets,
+            } = &mut self.blocks[para_idx].data
+            {
                 *content = prior;
+                if !line_leading_spaces.is_empty() {
+                    line_leading_spaces.pop();
+                }
+                if !line_source_offsets.is_empty() {
+                    line_source_offsets.pop();
+                }
             }
             self.open_stack.pop();
             self.finalize_block(para_idx);
@@ -1399,6 +1710,8 @@ impl BlockEngine {
                     rows: Vec::new(),
                 },
             );
+            self.blocks[tbl].source_start = header_doc_start;
+            self.blocks[tbl].source_end = self.cur_line_end;
             self.open_stack.push(tbl);
         } else {
             // Replace the single-line Paragraph directly with Table (preserving stable_id!)
@@ -1407,6 +1720,7 @@ impl BlockEngine {
                 header: header_cells,
                 rows: Vec::new(),
             };
+            self.extend_ancestors_source_end(para_idx, self.cur_line_end);
             self.mark_top_modified(para_idx);
         }
         true
@@ -1454,7 +1768,7 @@ impl BlockEngine {
 // Block Starter & Closer Recognizers (CommonMark 0.31.2 + GFM 0.29 + AI)
 // ============================================================================
 
-fn parse_atx_heading(s: &str) -> Option<(u8, &str)> {
+fn parse_atx_heading(s: &str) -> Option<(u8, &str, usize)> {
     let bytes = s.as_bytes();
     let mut hashes = 0usize;
     while hashes < bytes.len() && bytes[hashes] == b'#' {
@@ -1467,9 +1781,11 @@ fn parse_atx_heading(s: &str) -> Option<(u8, &str)> {
         return None;
     }
 
-    let mut content = &s[hashes..];
-    // Strip leading/trailing spaces & tabs
-    content = content.trim_matches(|c| c == ' ' || c == '\t');
+    let mut lead = hashes;
+    while lead < bytes.len() && matches!(bytes[lead], b' ' | b'\t') {
+        lead += 1;
+    }
+    let mut content = s[lead..].trim_end_matches(|c| c == ' ' || c == '\t');
 
     // Optional closing sequence of '#' preceded by space/tab (or whole content is '#')
     let cbytes = content.as_bytes();
@@ -1485,7 +1801,7 @@ fn parse_atx_heading(s: &str) -> Option<(u8, &str)> {
         }
     }
 
-    Some((hashes as u8, content))
+    Some((hashes as u8, content, lead))
 }
 
 fn parse_setext_underline(s: &str) -> Option<u8> {
@@ -1818,6 +2134,14 @@ fn contains_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
 // --- GFM Tables ---
 
 pub fn split_table_row(line: &str) -> Vec<String> {
+    split_table_row_with_ext(line, Extensions::GFM)
+}
+
+/// Split a GFM table row into trimmed cells, skipping unescaped `|` inside matched
+/// backtick code spans, balanced Markdown link destinations `](...)`, and (when math
+/// extensions are active) inline `$...$` / `$$...$$` / `\(...\)` math spans (Issue #1).
+/// Strictly $O(N)$ linear time even on pathological unclosed delimiters.
+pub fn split_table_row_with_ext(line: &str, exts: Extensions) -> Vec<String> {
     let trimmed = line.trim_matches(|c| c == ' ' || c == '\t');
     let bytes = trimmed.as_bytes();
     let mut start = 0;
@@ -1841,37 +2165,268 @@ pub fn split_table_row(line: &str) -> Vec<String> {
 
     let inner = &trimmed[start..end];
     let ibytes = inner.as_bytes();
-    let mut cells = Vec::new();
-    // Fast path: no `\|` escape in row -> pure zero-copy split on `|`!
-    if crate::simd::find_byte(ibytes, b'\\').is_none() {
+    let math_dollar = exts.contains(Extensions::MATH_DOLLAR);
+    let math_latex = exts.contains(Extensions::MATH_LATEX_DELIMS);
+
+    // Zero-copy fast path: no `\`, no `` ` ``, and no `$` (when math_dollar is active).
+    if crate::simd::find_byte(ibytes, b'\\').is_none()
+        && crate::simd::find_byte(ibytes, b'`').is_none()
+        && (!math_dollar || crate::simd::find_byte(ibytes, b'$').is_none())
+    {
+        let mut cells = Vec::new();
         for part in inner.split('|') {
             cells.push(String::from(part.trim_matches(|c| c == ' ' || c == '\t')));
         }
         return cells;
     }
 
+    let mut cells = Vec::new();
     let mut cur = String::new();
     let mut i = 0;
     let mut seg = 0;
+    let mut unmatched_bt_mask: u64 = 0;
+    let mut no_more_single_dollar = false;
+    let mut no_more_double_dollar = false;
+    let mut no_more_latex_paren = false;
+
     while i < ibytes.len() {
-        if ibytes[i] == b'\\' && i + 1 < ibytes.len() && ibytes[i + 1] == b'|' {
-            cur.push_str(&inner[seg..i]);
-            cur.push('|');
-            i += 2;
-            seg = i;
-        } else if ibytes[i] == b'|' {
-            cur.push_str(&inner[seg..i]);
-            cells.push(String::from(cur.trim_matches(|c| c == ' ' || c == '\t')));
-            cur.clear();
-            i += 1;
-            seg = i;
-        } else {
-            i += 1;
+        match ibytes[i] {
+            b'\\' => {
+                if i + 1 < ibytes.len() && ibytes[i + 1] == b'|' {
+                    cur.push_str(&inner[seg..i]);
+                    cur.push('|');
+                    i += 2;
+                    seg = i;
+                } else if math_latex
+                    && !no_more_latex_paren
+                    && i + 1 < ibytes.len()
+                    && ibytes[i + 1] == b'('
+                {
+                    if let Some(rel) = find_table_latex_close(&ibytes[i + 2..], b')') {
+                        i = i + 2 + rel + 2;
+                    } else {
+                        no_more_latex_paren = true;
+                        i += 2;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'`' => {
+                let run_start = i;
+                while i < ibytes.len() && ibytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - run_start;
+                let bit = if ticks <= 64 { Some(1u64 << (ticks - 1)) } else { None };
+                if bit.is_some_and(|b| (unmatched_bt_mask & b) != 0) {
+                    continue;
+                }
+                if let Some(close_end) = find_matching_backticks(ibytes, i, ticks) {
+                    // Preserve `\|` -> `|` inside code spans for GFM Example 200 (`| b `\|` az |`)
+                    // while keeping bare `|` inside the code span as literal text (Issue #1).
+                    cur.push_str(&inner[seg..run_start]);
+                    push_unescaped_table_pipes(&inner[run_start..close_end], &mut cur);
+                    i = close_end;
+                    seg = i;
+                } else if let Some(b) = bit {
+                    unmatched_bt_mask |= b;
+                }
+            }
+            b']' if i + 1 < ibytes.len() && ibytes[i + 1] == b'(' => {
+                // Skip balanced Markdown link destination `](...)` (if it contains no unescaped `|`)
+                // so `$` inside a URL like `[a](https://example.com/$x)` cannot pair across columns.
+                if let Some(dest_end) = scan_table_link_dest(ibytes, i + 1) {
+                    i = dest_end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' if math_dollar => {
+                if i + 1 < ibytes.len() && ibytes[i + 1] == b'$' {
+                    if !no_more_double_dollar {
+                        if let Some(close_end) = find_table_double_dollar(ibytes, i + 2) {
+                            i = close_end;
+                            continue;
+                        } else {
+                            no_more_double_dollar = true;
+                        }
+                    }
+                    i += 2;
+                } else if !no_more_single_dollar
+                    && i + 1 < ibytes.len()
+                    && !matches!(ibytes[i + 1], b' ' | b'\t')
+                {
+                    match find_table_single_dollar(ibytes, i + 1) {
+                        TableDollarResult::Closed(close_end) => {
+                            i = close_end;
+                        }
+                        TableDollarResult::Aborted => {
+                            i += 1;
+                        }
+                        TableDollarResult::Eof => {
+                            no_more_single_dollar = true;
+                            i += 1;
+                        }
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            b'|' => {
+                cur.push_str(&inner[seg..i]);
+                cells.push(String::from(cur.trim_matches(|c| c == ' ' || c == '\t')));
+                cur.clear();
+                i += 1;
+                seg = i;
+            }
+            _ => i += 1,
         }
     }
     cur.push_str(&inner[seg..]);
     cells.push(String::from(cur.trim_matches(|c| c == ' ' || c == '\t')));
     cells
+}
+
+fn push_unescaped_table_pipes(s: &str, out: &mut String) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut seg = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+            out.push_str(&s[seg..i]);
+            out.push('|');
+            i += 2;
+            seg = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[seg..]);
+}
+
+fn find_matching_backticks(bytes: &[u8], start: usize, ticks: usize) -> Option<usize> {
+    let mut scan = start;
+    while scan < bytes.len() {
+        if let Some(rel) = crate::simd::find_byte(&bytes[scan..], b'`') {
+            let run_start = scan + rel;
+            let mut run_end = run_start;
+            while run_end < bytes.len() && bytes[run_end] == b'`' {
+                run_end += 1;
+            }
+            if run_end - run_start == ticks {
+                return Some(run_end);
+            }
+            scan = run_end;
+        } else {
+            break;
+        }
+    }
+    None
+}
+
+fn scan_table_link_dest(bytes: &[u8], open_paren: usize) -> Option<usize> {
+    if bytes.get(open_paren) != Some(&b'(') {
+        return None;
+    }
+    let mut i = open_paren + 1;
+    let mut depth = 1u32;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'|' => return None, // unescaped table cell separator breaks link destination
+            b'(' => {
+                depth += 1;
+                if depth > 32 {
+                    return None;
+                }
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                i += 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn find_table_latex_close(bytes: &[u8], close_byte: u8) -> Option<usize> {
+    let mut i = 0;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' && bytes[i + 1] == close_byte {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_table_double_dollar(bytes: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'$' && bytes[i + 1] == b'$' {
+            return Some(i + 2);
+        }
+        i += 1;
+    }
+    None
+}
+
+enum TableDollarResult {
+    Closed(usize),
+    Aborted,
+    Eof,
+}
+
+fn find_table_single_dollar(bytes: &[u8], start: usize) -> TableDollarResult {
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if i + 1 < bytes.len() => i += 2,
+            b'`' => {
+                // Skip matched code spans inside table cell scan
+                let run_start = i;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let ticks = i - run_start;
+                if let Some(close_end) = find_matching_backticks(bytes, i, ticks) {
+                    i = close_end;
+                }
+            }
+            b']' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
+                if let Some(dest_end) = scan_table_link_dest(bytes, i + 1) {
+                    i = dest_end;
+                } else {
+                    i += 1;
+                }
+            }
+            b'$' => {
+                let prev = bytes[i - 1];
+                let next = bytes.get(i + 1).copied();
+                let next_is_digit = next.is_some_and(|b| b.is_ascii_digit());
+                let prev_is_ws = matches!(prev, b' ' | b'\t');
+                let env_var_boundary = matches!(prev, b'/' | b',' | b'-' | b'[' | b'(')
+                    && next.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+                if !prev_is_ws && !next_is_digit && !env_var_boundary {
+                    return TableDollarResult::Closed(i + 1);
+                }
+                // Encountered an invalid unescaped `$` (currency, env var, or spaced `$`): abort!
+                return TableDollarResult::Aborted;
+            }
+            _ => i += 1,
+        }
+    }
+    TableDollarResult::Eof
 }
 
 fn parse_table_delimiter_row(line: &str, max_cols: usize) -> Option<Vec<Alignment>> {
@@ -1986,9 +2541,100 @@ fn parse_opening_math_block<'a>(
         if let Some(inner) = after.strip_suffix("\\]") {
             return Some((MathBlockDelim::Bracket, inner.trim(), true));
         }
-        return Some((MathBlockDelim::Bracket, after.trim_start(), false));
+        // Issue #5.1: Do not open a multi-line MathBlock when `\[` has trailing text without `\]`
+        // (e.g. escaped `\[Note] Identity` followed by a setext underline `=`).
+        return None;
     }
     None
+}
+
+/// Parse an allowlisted remark-style leaf directive: `::name[label]{attrs}` (Issue #9.7).
+fn parse_leaf_directive(
+    s: &str,
+    allowlist: &[String],
+) -> Option<(String, String, Vec<(String, String)>)> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 3 || bytes[0] != b':' || bytes[1] != b':' || bytes[2] == b':' {
+        return None;
+    }
+    if !bytes[2].is_ascii_alphabetic() {
+        return None;
+    }
+    let mut i = 3;
+    while i < bytes.len()
+        && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'-' | b'_'))
+    {
+        i += 1;
+    }
+    let name = &s[2..i];
+    if !allowlist.iter().any(|allowed| allowed == name) {
+        return None;
+    }
+
+    let mut label = String::new();
+    if i < bytes.len() && bytes[i] == b'[' {
+        i += 1;
+        let mut depth = 1u32;
+        let l_start = i;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'[' {
+                depth += 1;
+            } else if bytes[i] == b']' {
+                depth -= 1;
+                if depth == 0 {
+                    label = unescape_string(&s[l_start..i]);
+                    i += 1;
+                    break;
+                }
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+    }
+
+    let mut attrs = Vec::new();
+    if i < bytes.len() && bytes[i] == b'{' {
+        i += 1;
+        let a_start = i;
+        let mut quote: Option<u8> = None;
+        let mut closed = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    quote = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                quote = Some(b);
+            } else if b == b'}' {
+                attrs = parse_directive_attrs(&s[a_start..i]);
+                i += 1;
+                closed = true;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return None;
+        }
+    }
+
+    // Only trailing spaces/tabs allowed after a leaf directive
+    if bytes[i..].iter().any(|&b| !matches!(b, b' ' | b'\t')) {
+        return None;
+    }
+
+    Some((String::from(name), label, attrs))
 }
 
 fn is_closing_math_fence(s: &str, delim: MathBlockDelim) -> bool {

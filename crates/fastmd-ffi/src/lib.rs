@@ -18,6 +18,19 @@ pub const FMD_FLAG_HEADING_IDS: u32 = 1 << 3;
 pub const FMD_FLAG_BLOCK_EXTERNAL_IMAGES: u32 = 1 << 4;
 pub const FMD_FLAG_EXTERNAL_LINK_REL: u32 = 1 << 5;
 pub const FMD_FLAG_NO_BLOCK_IDS: u32 = 1 << 6;
+pub const FMD_FLAG_GFM_FOOTNOTES: u32 = 1 << 7;
+pub const FMD_FLAG_MATH_FENCES: u32 = 1 << 8;
+pub const FMD_FLAG_MATHML_ARIA_LABEL: u32 = 1 << 9;
+pub const FMD_FLAG_REQUIRE_CLOSED_MATH: u32 = 1 << 10;
+pub const FMD_FLAG_SOURCE_POSITIONS: u32 = 1 << 11;
+pub const FMD_FLAG_CJK_FRIENDLY: u32 = 1 << 12;
+pub const FMD_FLAG_NO_SINGLE_TILDE: u32 = 1 << 13;
+pub const FMD_FLAG_WINDOWS_PATHS: u32 = 1 << 14;
+pub const FMD_FLAG_AUTOLINK_BOUNDARIES: u32 = 1 << 15;
+pub const FMD_FLAG_LEADING_WHITESPACE: u32 = 1 << 16;
+pub const FMD_FLAG_CODE_META: u32 = 1 << 17;
+pub const FMD_FLAG_ESCAPE_HTML: u32 = 1 << 18;
+pub const FMD_FLAG_SKIP_HTML: u32 = 1 << 19;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -56,6 +69,14 @@ fn build_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOp
     if (flags & FMD_FLAG_BLOCK_EXTERNAL_IMAGES) != 0 {
         opts.image_policy = ImagePolicy::BlockExternal;
     }
+    opts.require_closed_math = (flags & FMD_FLAG_REQUIRE_CLOSED_MATH) != 0;
+    opts.source_positions = (flags & FMD_FLAG_SOURCE_POSITIONS) != 0;
+    opts.cjk_friendly = (flags & FMD_FLAG_CJK_FRIENDLY) != 0;
+    opts.single_tilde_strikethrough = (flags & FMD_FLAG_NO_SINGLE_TILDE) == 0;
+    opts.windows_paths = (flags & FMD_FLAG_WINDOWS_PATHS) != 0;
+    opts.autolink_boundaries = (flags & FMD_FLAG_AUTOLINK_BOUNDARIES) != 0;
+    opts.leading_whitespace = (flags & FMD_FLAG_LEADING_WHITESPACE) != 0;
+
     let html_opts = HtmlRenderOptions {
         emit_block_ids: (flags & FMD_FLAG_NO_BLOCK_IDS) == 0,
         highlight_code: (flags & FMD_FLAG_HIGHLIGHT) != 0,
@@ -63,6 +84,13 @@ fn build_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOp
         external_link_rel: (flags & FMD_FLAG_EXTERNAL_LINK_REL) != 0,
         soft_break_as_br: (flags & FMD_FLAG_SOFT_BREAK_BR) != 0,
         heading_ids: (flags & FMD_FLAG_HEADING_IDS) != 0,
+        gfm_footnotes: (flags & FMD_FLAG_GFM_FOOTNOTES) != 0,
+        math_fences: (flags & FMD_FLAG_MATH_FENCES) != 0,
+        mathml_aria_label: (flags & FMD_FLAG_MATHML_ARIA_LABEL) != 0,
+        source_positions: (flags & FMD_FLAG_SOURCE_POSITIONS) != 0,
+        code_meta: (flags & FMD_FLAG_CODE_META) != 0,
+        escape_html: (flags & FMD_FLAG_ESCAPE_HTML) != 0,
+        skip_html: (flags & FMD_FLAG_SKIP_HTML) != 0,
     };
     (opts, html_opts)
 }
@@ -145,6 +173,47 @@ pub unsafe extern "C" fn fmd_html_session_finish(sess: *mut FmdHtmlSession) -> F
         ptr: s.wire_buf.as_ptr(),
         len: s.wire_buf.len(),
     }
+}
+
+/// Return the UTF-8 byte offset where the current open top-level block began,
+/// or `u32::MAX` (`UINT32_MAX`) when no top-level block is open (Issue #8.3).
+///
+/// # Safety
+/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fmd_html_session_open_block_start(sess: *mut FmdHtmlSession) -> u32 {
+    if sess.is_null() {
+        return u32::MAX;
+    }
+    let s = unsafe { &*sess };
+    s.session.open_block_start().unwrap_or(u32::MAX)
+}
+
+/// Configure comma-separated allowlisted directive names on an open session (Issue #9.7).
+///
+/// # Safety
+/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fmd_html_session_set_directives(
+    sess: *mut FmdHtmlSession,
+    ptr: *const u8,
+    len: usize,
+) {
+    if sess.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *sess };
+    let csv = if ptr.is_null() || len == 0 {
+        ""
+    } else {
+        std::str::from_utf8(unsafe { slice::from_raw_parts(ptr, len) }).unwrap_or("")
+    };
+    s.session.stream.engine.options.directives = csv
+        .split(',')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(String::from)
+        .collect();
 }
 
 /// Free a session created by `fmd_html_session_new*`.

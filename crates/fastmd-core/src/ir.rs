@@ -64,6 +64,7 @@ pub enum BlockKind {
     SemanticBlock = 12,
     FootnoteDef = 13,
     LinkRefDef = 14,
+    Directive = 15,
 }
 
 #[repr(u8)]

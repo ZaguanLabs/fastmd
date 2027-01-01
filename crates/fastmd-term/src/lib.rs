@@ -729,7 +729,7 @@ fn render_block_inner(
                 out.push(rule);
             }
         }
-        BlockData::Paragraph { content } => {
+        BlockData::Paragraph { content, .. } => {
             let mut ctx = InlineContext {
                 options,
                 refs,
@@ -1057,6 +1057,14 @@ fn render_block_inner(
                 );
             }
         }
+        BlockData::Directive { name, label, .. } => {
+            let mut l = StyledLine::new();
+            l.push(format!("::{name}"), theme.citation, None);
+            if !label.is_empty() {
+                l.push(format!(" {label}"), TermStyle::default(), None);
+            }
+            out.push(l);
+        }
     }
 }
 
@@ -1267,6 +1275,17 @@ fn flatten_inlines(
                 style: theme.citation,
                 link_url: None,
             }),
+            Inline::Directive { name, children, .. } => {
+                if children.is_empty() {
+                    out.push(StyledSpan {
+                        text: format!(":{name}"),
+                        style: theme.citation,
+                        link_url: None,
+                    });
+                } else {
+                    flatten_inlines(children, theme.citation, link, theme, out);
+                }
+            }
             Inline::HtmlInline(raw) => out.push(StyledSpan {
                 text: String::from(*raw),
                 style: style.dim(),

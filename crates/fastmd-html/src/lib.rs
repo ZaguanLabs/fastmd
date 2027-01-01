@@ -4,16 +4,16 @@
 extern crate alloc;
 
 use alloc::collections::BTreeMap;
-use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
-use fastmd_core::inline::try_plain_inline_fast_path;
+use fastmd_core::inline::try_plain_inline_fast_path_with_options;
 use fastmd_core::security::{
-    ImageDecision, escape_html_text, evaluate_image_url, is_safe_url, write_sanitized_raw_html,
+    ImageDecision, escape_html_text, evaluate_image_url_with_options, is_safe_url_with_options,
+    write_sanitized_raw_html,
 };
-use fastmd_core::util::percent_encode_url;
+use fastmd_core::util::{normalize_label, percent_encode_url_with_options};
 use fastmd_core::{
     AlertKind, Alignment, BlockData, BlockDelta, BlockEngine, BlockId, BlockKind, BlockNode,
     Extensions, FenceKind, Inline, InlineContext, ListKind, Options, RefIndex, SecurityProfile,
@@ -113,6 +113,21 @@ pub struct HtmlRenderOptions {
     pub soft_break_as_br: bool,
     /// Auto-generate deduplicated GitHub-style `id="..."` anchor attributes on headings (`h1`..`h6`).
     pub heading_ids: bool,
+    /// Collect cited footnotes into a trailing GFM `<section data-footnotes="">` block with
+    /// sequential numbering, repeated-citation IDs (`fnref-1`, `fnref-1-2`), and backrefs (Issue #3).
+    pub gfm_footnotes: bool,
+    /// Render closed ```` ```math ```` fenced code blocks as display MathML when `render_mathml` is true (Issue #5).
+    pub math_fences: bool,
+    /// Emit `role="img" aria-label="..."` with the raw TeX source on `<math>` elements (Issue #7).
+    pub mathml_aria_label: bool,
+    /// Emit `data-sourcepos="<start>-<end>"` UTF-8 byte range attributes on blocks and inline elements (Issue #9.1).
+    pub source_positions: bool,
+    /// Emit fenced code info text after the language identifier as `data-meta="..."` on `<code>` (Issue #9.8).
+    pub code_meta: bool,
+    /// Escape raw HTML blocks and inline HTML tags as literal text, independent of `SecurityProfile` (Issue #9.9).
+    pub escape_html: bool,
+    /// Drop raw HTML blocks and inline HTML tags completely, independent of `SecurityProfile` (Issue #9.9).
+    pub skip_html: bool,
 }
 
 impl Default for HtmlRenderOptions {
@@ -124,9 +139,144 @@ impl Default for HtmlRenderOptions {
             external_link_rel: false,
             soft_break_as_br: false,
             heading_ids: false,
+            gfm_footnotes: false,
+            math_fences: false,
+            mathml_aria_label: false,
+            source_positions: false,
+            code_meta: false,
+            escape_html: false,
+            skip_html: false,
         }
     }
 }
+
+/// Lightweight zero-`core::fmt` decimal integer formatter (shrinks WASM binary size & avoids `format!`).
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    let mut buf = [0u8; 10];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: `buf[i..]` contains only ASCII digits `'0'..='9'`.
+    if let Ok(s) = core::str::from_utf8(&buf[i..]) {
+        out.push_str(s);
+    }
+}
+
+#[inline]
+fn write_sourcepos_attr(out: &mut String, start: u32, end: u32) {
+    out.push_str(" data-sourcepos=\"");
+    push_u32(out, start);
+    out.push('-');
+    push_u32(out, end);
+    out.push('"');
+}
+
+/// Write a valid JSON object string (HTML-attribute escaped) for directive `data-attributes="{...}"`.
+fn write_json_attrs_html(attrs: &[(String, String)], out: &mut String) {
+    out.push('{');
+    for (idx, (k, v)) in attrs.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write_json_str_html(k, out);
+        out.push(':');
+        write_json_str_html(v, out);
+    }
+    out.push('}');
+}
+
+fn write_json_str_html(s: &str, out: &mut String) {
+    out.push_str("&quot;");
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\&quot;"),
+            '\\' => out.push_str("\\\\"),
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                out.push_str("\\u00");
+                let b = c as u8;
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push_str("&quot;");
+}
+
+/// Maps inline relative byte spans back to document UTF-8 byte spans.
+#[derive(Copy, Clone)]
+enum SourceMap<'a> {
+    None,
+    Offset(u32),
+    Lines(&'a [(u32, u32)]),
+}
+
+impl<'a> SourceMap<'a> {
+    #[inline]
+    fn map(&self, rel: (u32, u32)) -> Option<(u32, u32)> {
+        match *self {
+            SourceMap::None => None,
+            SourceMap::Offset(base) => Some((
+                base.saturating_add(rel.0),
+                base.saturating_add(rel.1),
+            )),
+            SourceMap::Lines(lines) => {
+                if lines.is_empty() {
+                    return None;
+                }
+                let map_pt = |p: u32| -> u32 {
+                    let idx = lines.partition_point(|&(coff, _)| coff <= p);
+                    if idx > 0 {
+                        let (coff, doff) = lines[idx - 1];
+                        doff.saturating_add(p - coff)
+                    } else {
+                        p
+                    }
+                };
+                Some((map_pt(rel.0), map_pt(rel.1)))
+            }
+        }
+    }
+}
+
+/// Tracks footnote citations in citation order for GFM `<section data-footnotes="">` rendering (Issue #3).
+#[derive(Clone, Debug, Default)]
+struct FootnoteTracker {
+    order: Vec<String>,
+    /// Normalized footnote label -> (1-based display index, citation count).
+    cited: BTreeMap<String, (u32, u32)>,
+}
+
+impl FootnoteTracker {
+    fn cite(&mut self, norm_label: &str) -> (u32, u32) {
+        if let Some(entry) = self.cited.get_mut(norm_label) {
+            entry.1 += 1;
+            return *entry;
+        }
+        let num = self.order.len() as u32 + 1;
+        let owned = String::from(norm_label);
+        self.order.push(owned.clone());
+        self.cited.insert(owned, (num, 1));
+        (num, 1)
+    }
+}
+
+const SYNTH_TAIL_ID: BlockId = BlockId(u32::MAX);
+const FOOTNOTES_SECTION_ID: BlockId = BlockId(u32::MAX - 1);
 
 /// Deterministic GitHub-style heading slug tracker with per-`BlockId` stability across streaming updates.
 #[derive(Clone, Debug, Default)]
@@ -161,7 +311,10 @@ impl HeadingSlugger {
             .values()
             .any(|(_, assigned)| assigned == &candidate)
         {
-            candidate = format!("{base}-{suffix}");
+            candidate.clear();
+            candidate.push_str(&base);
+            candidate.push('-');
+            push_u32(&mut candidate, suffix);
             suffix += 1;
         }
         self.by_block
@@ -202,10 +355,112 @@ pub fn render_to_html_with_options(
     options: &Options,
     html_opts: &HtmlRenderOptions,
 ) -> String {
-    let mut engine = parse_document(input, options.clone());
     let mut out = String::with_capacity(input.len() + (input.len() >> 2) + 64);
-    render_engine_into(&mut engine, html_opts, &mut out);
+    render_to_html_into(input, options, html_opts, &mut out);
     out
+}
+
+/// Render a complete Markdown string directly into a caller-owned `String` buffer
+/// (clearing `out` first, enabling zero-allocation buffer reuse in WASM/FFI — Issue #6.2 & #6.3).
+pub fn render_to_html_into(
+    input: &str,
+    options: &Options,
+    html_opts: &HtmlRenderOptions,
+    out: &mut String,
+) {
+    out.clear();
+    if input.is_empty() {
+        return;
+    }
+
+    // Fast static single-paragraph path (Issue #6.3): bypasses BlockEngine/StreamSession/BTreeMap
+    // completely when input is guaranteed to be a single paragraph with no block-level triggers.
+    if let Some(body) = try_single_paragraph_static_fast_path(input, options, html_opts) {
+        let emit_sp = html_opts.source_positions || options.source_positions;
+        if emit_sp {
+            out.push_str("<p");
+            write_sourcepos_attr(out, 0, body.len() as u32);
+            out.push('>');
+        } else {
+            out.push_str("<p>");
+        }
+        let mut refs = RefIndex::new();
+        let fn_defs = BTreeMap::new();
+        let smap = if emit_sp {
+            SourceMap::Offset(0)
+        } else {
+            SourceMap::None
+        };
+        render_inline_text_fast(
+            body,
+            options,
+            &mut refs,
+            &fn_defs,
+            BlockId(1),
+            false,
+            false,
+            html_opts,
+            smap,
+            &[],
+            None,
+            out,
+        );
+        out.push_str("</p>\n");
+        return;
+    }
+
+    let mut engine = parse_document(input, options.clone());
+    render_engine_into(&mut engine, html_opts, out);
+}
+
+/// Returns `Some(body)` if `input` is strictly guaranteed to parse as a single `Paragraph`
+/// block under CommonMark 0.31.2 + GFM 0.29 + AI extensions without constructing `BlockEngine`.
+fn try_single_paragraph_static_fast_path<'a>(
+    input: &'a str,
+    options: &Options,
+    html_opts: &HtmlRenderOptions,
+) -> Option<&'a str> {
+    if options.leading_whitespace || html_opts.gfm_footnotes || html_opts.emit_block_ids {
+        return None;
+    }
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || bytes.len() > options.limits.max_input_bytes as usize {
+        return None;
+    }
+    if fastmd_core::simd::find_byte(bytes, b'\r').is_some()
+        || fastmd_core::simd::find_byte(bytes, 0).is_some()
+    {
+        return None;
+    }
+    // Strip a single optional trailing '\n'
+    let body_end = if bytes[bytes.len() - 1] == b'\n' {
+        bytes.len() - 1
+    } else {
+        bytes.len()
+    };
+    if body_end == 0 {
+        return None;
+    }
+    let body = &bytes[..body_end];
+    // Every line must be non-empty and start with an ASCII letter or non-ASCII UTF-8 byte
+    // (cannot start any ATX/setext heading, list, quote, fence, hr, html, math, directive, refdef, or footnote).
+    let mut line_start = 0usize;
+    loop {
+        if line_start >= body.len() {
+            return None; // trailing blank line
+        }
+        let first = body[line_start];
+        if !(first.is_ascii_alphabetic() || first >= 0x80) {
+            return None;
+        }
+        match fastmd_core::simd::find_byte(&body[line_start..], b'\n') {
+            Some(rel) => {
+                line_start += rel + 1;
+            }
+            None => break,
+        }
+    }
+    Some(&input[..body_end])
 }
 
 /// Render an already-parsed `BlockEngine` to HTML.
@@ -221,6 +476,12 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
     let refs = &mut engine.refs;
     let footnote_defs = &engine.footnote_defs;
     let mut slugger = HeadingSlugger::new();
+    let mut fn_tracker = if html_opts.gfm_footnotes {
+        Some(FootnoteTracker::default())
+    } else {
+        None
+    };
+
     for &blk_idx in &blocks[0].children {
         render_block_ref(
             blocks,
@@ -233,9 +494,118 @@ fn render_engine_into(engine: &mut BlockEngine, html_opts: &HtmlRenderOptions, o
             false,
             html_opts,
             &mut slugger,
+            fn_tracker.as_mut(),
             out,
         );
     }
+
+    if let Some(mut tracker) = fn_tracker {
+        if !tracker.order.is_empty() {
+            render_gfm_footnotes_section(
+                blocks,
+                options,
+                refs,
+                footnote_defs,
+                html_opts,
+                &mut slugger,
+                &mut tracker,
+                false,
+                out,
+            );
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_gfm_footnotes_section(
+    blocks: &[BlockNode],
+    options: &Options,
+    refs: &mut RefIndex,
+    footnote_defs: &BTreeMap<String, usize>,
+    html_opts: &HtmlRenderOptions,
+    slugger: &mut HeadingSlugger,
+    tracker: &mut FootnoteTracker,
+    emit_section_block_id: bool,
+    out: &mut String,
+) {
+    out.push_str("<section data-footnotes=\"\" class=\"footnotes\"");
+    if emit_section_block_id {
+        out.push_str(" data-fmd-id=\"");
+        push_u32(out, FOOTNOTES_SECTION_ID.0);
+        out.push('"');
+    }
+    out.push_str(">\n<ol>\n");
+
+    let mut i = 0;
+    while i < tracker.order.len() {
+        let norm_label = tracker.order[i].clone();
+        let (num, _) = tracker.cited[&norm_label];
+        if let Some(&def_idx) = footnote_defs.get(&norm_label) {
+            out.push_str("<li id=\"fn-");
+            push_u32(out, num);
+            out.push_str("\">\n");
+
+            let mut body = String::new();
+            for &c in &blocks[def_idx].children {
+                render_block_ref(
+                    blocks,
+                    options,
+                    refs,
+                    footnote_defs,
+                    c,
+                    false,
+                    false,
+                    false,
+                    html_opts,
+                    slugger,
+                    Some(tracker),
+                    &mut body,
+                );
+            }
+
+            // Re-read final citation count (in case another footnote also cited this one)
+            let final_count = tracker.cited[&norm_label].1;
+            let mut backrefs = String::new();
+            for k in 1..=final_count {
+                backrefs.push_str(" <a href=\"#fnref-");
+                push_u32(&mut backrefs, num);
+                if k > 1 {
+                    backrefs.push('-');
+                    push_u32(&mut backrefs, k);
+                }
+                backrefs.push_str("\" class=\"footnote-backref\" data-footnote-backref=\"\" aria-label=\"Back to reference ");
+                push_u32(&mut backrefs, num);
+                if k > 1 {
+                    backrefs.push('-');
+                    push_u32(&mut backrefs, k);
+                }
+                backrefs.push_str("\">↩");
+                if k > 1 {
+                    backrefs.push_str("<sup>");
+                    push_u32(&mut backrefs, k);
+                    backrefs.push_str("</sup>");
+                }
+                backrefs.push_str("</a>");
+            }
+
+            if body.ends_with("</p>\n") {
+                let split_at = body.len() - "</p>\n".len();
+                out.push_str(&body[..split_at]);
+                out.push_str(&backrefs);
+                out.push_str("</p>\n");
+            } else {
+                out.push_str(&body);
+                if !backrefs.is_empty() {
+                    out.push_str(backrefs.trim_start());
+                    out.push('\n');
+                }
+            }
+            out.push_str("</li>\n");
+        }
+        i += 1;
+    }
+
+    out.push_str("</ol>\n</section>\n");
 }
 
 #[cfg(feature = "highlight")]
@@ -253,6 +623,7 @@ struct CodeBlockStreamState {
 struct TrackedBlock {
     emitted: bool,
     sealed: bool,
+    preview_dirty: bool,
     code_stream: Option<CodeBlockStreamState>,
     table_emitted_rows: usize,
 }
@@ -268,6 +639,7 @@ pub struct HtmlSession {
     slugger: HeadingSlugger,
     /// Currently displayed provisional tail block ID (if partial line creates a synthetic block).
     provisional_tail_id: Option<BlockId>,
+    provisional_tail_kind: BlockKind,
     #[cfg(feature = "highlight")]
     highlighter: Option<alloc::boxed::Box<dyn Highlighter>>,
 }
@@ -287,6 +659,7 @@ impl HtmlSession {
             id_to_idx: BTreeMap::new(),
             slugger: HeadingSlugger::new(),
             provisional_tail_id: None,
+            provisional_tail_kind: BlockKind::Paragraph,
             #[cfg(feature = "highlight")]
             highlighter: None,
         }
@@ -297,6 +670,13 @@ impl HtmlSession {
         self.html_opts.highlight_code = true;
         self.highlighter = Some(hl);
         self
+    }
+
+    /// Return the UTF-8 byte offset where the current open top-level block began,
+    /// or `None` when no top-level block is currently open (Issue #8.3).
+    #[inline]
+    pub fn open_block_start(&self) -> Option<u32> {
+        self.stream.open_block_start()
     }
 
     /// Push a chunk of UTF-8/raw bytes and return incremental HTML patch operations.
@@ -321,7 +701,7 @@ impl HtmlSession {
             batch.push_op(
                 HtmlPatchOpKind::RemoveBlock,
                 tid,
-                BlockKind::Paragraph,
+                self.provisional_tail_kind,
                 PatchSlot::None,
                 false,
                 "",
@@ -329,6 +709,80 @@ impl HtmlSession {
         }
         let deltas = self.stream.finish();
         self.apply_deltas(&deltas, &mut batch);
+
+        // Issue #3.3: When `gfm_footnotes` is enabled and footnote definitions exist, perform a
+        // deterministic document-wide citation pass so numbering/repeated-ref IDs/backrefs match
+        // static rendering 100%, and emit the collected `<section data-footnotes="">` block.
+        if self.html_opts.gfm_footnotes && !self.stream.engine.footnote_defs.is_empty() {
+            let mut tracker = FootnoteTracker::default();
+            let mut final_slugger = HeadingSlugger::new();
+            let top_children: Vec<usize> = self.stream.engine.blocks[0].children.clone();
+            for idx in top_children {
+                if matches!(self.stream.engine.blocks[idx].data, BlockData::FootnoteDef { .. }) {
+                    continue;
+                }
+                let id = self.stream.engine.blocks[idx].stable_id;
+                let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
+                let mut html = String::new();
+                let before_citations: u32 = tracker.cited.values().map(|&(_, c)| c).sum();
+                render_block(
+                    &mut self.stream.engine,
+                    idx,
+                    false,
+                    false,
+                    false,
+                    &self.html_opts,
+                    &mut final_slugger,
+                    Some(&mut tracker),
+                    &mut html,
+                );
+                let after_citations: u32 = tracker.cited.values().map(|&(_, c)| c).sum();
+                if after_citations > before_citations {
+                    let op = if self.tracked.get(&id).is_some_and(|t| t.emitted) {
+                        HtmlPatchOpKind::ReplaceBlock
+                    } else {
+                        HtmlPatchOpKind::AppendBlock
+                    };
+                    batch.push_op(op, id, bk, PatchSlot::None, false, &html);
+                    batch.push_op(HtmlPatchOpKind::SealBlock, id, bk, PatchSlot::None, false, "");
+                }
+            }
+            if !tracker.order.is_empty() {
+                let mut sec_html = String::new();
+                let blocks = &self.stream.engine.blocks;
+                let options = &self.stream.engine.options;
+                let refs = &mut self.stream.engine.refs;
+                let footnote_defs = &self.stream.engine.footnote_defs;
+                render_gfm_footnotes_section(
+                    blocks,
+                    options,
+                    refs,
+                    footnote_defs,
+                    &self.html_opts,
+                    &mut final_slugger,
+                    &mut tracker,
+                    self.html_opts.emit_block_ids,
+                    &mut sec_html,
+                );
+                batch.push_op(
+                    HtmlPatchOpKind::AppendBlock,
+                    FOOTNOTES_SECTION_ID,
+                    BlockKind::FootnoteDef,
+                    PatchSlot::None,
+                    false,
+                    &sec_html,
+                );
+                batch.push_op(
+                    HtmlPatchOpKind::SealBlock,
+                    FOOTNOTES_SECTION_ID,
+                    BlockKind::FootnoteDef,
+                    PatchSlot::None,
+                    false,
+                    "",
+                );
+            }
+        }
+
         batch
     }
 
@@ -346,7 +800,7 @@ impl HtmlSession {
             batch.push_op(
                 HtmlPatchOpKind::RemoveBlock,
                 tid,
-                BlockKind::Paragraph,
+                self.provisional_tail_kind,
                 PatchSlot::None,
                 false,
                 "",
@@ -374,7 +828,14 @@ impl HtmlSession {
                     code_appends.push((top_idx, line_idx));
                 }
                 BlockDelta::TableRowAppended { top_idx, row_idx } => {
-                    table_appends.push((top_idx, row_idx));
+                    let id = self.stream.engine.blocks[top_idx].stable_id;
+                    if self.tracked.get(&id).is_some_and(|t| t.preview_dirty) {
+                        if !dirty_full.contains(&top_idx) {
+                            dirty_full.push(top_idx);
+                        }
+                    } else {
+                        table_appends.push((top_idx, row_idx));
+                    }
                 }
                 BlockDelta::Removed(idx) => {
                     let id = self.stream.engine.blocks[idx].stable_id;
@@ -411,6 +872,12 @@ impl HtmlSession {
 
         // 2. Emit Created / Modified / Back-patched blocks
         for idx in dirty_full {
+            // In GFM footnotes mode, FootnoteDef blocks are collected at finish() rather than rendered inline.
+            if self.html_opts.gfm_footnotes
+                && matches!(self.stream.engine.blocks[idx].data, BlockData::FootnoteDef { .. })
+            {
+                continue;
+            }
             let id = self.stream.engine.blocks[idx].stable_id;
             let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
             let is_open = self.stream.engine.blocks[idx].open;
@@ -419,6 +886,11 @@ impl HtmlSession {
             let already_emitted = self.tracked.get(&id).is_some_and(|t| t.emitted);
             let mut html = String::new();
             let track_unres = strict_eventual;
+            let mut tmp_fn_tracker = if self.html_opts.gfm_footnotes {
+                Some(FootnoteTracker::default())
+            } else {
+                None
+            };
             render_block(
                 &mut self.stream.engine,
                 idx,
@@ -427,6 +899,7 @@ impl HtmlSession {
                 track_unres,
                 &self.html_opts,
                 &mut self.slugger,
+                tmp_fn_tracker.as_mut(),
                 &mut html,
             );
 
@@ -475,6 +948,7 @@ impl HtmlSession {
                 TrackedBlock {
                     emitted: true,
                     sealed: !is_open,
+                    preview_dirty: false,
                     code_stream,
                     table_emitted_rows: table_rows_now,
                 },
@@ -571,9 +1045,18 @@ impl HtmlSession {
                 false,
                 track_unres,
                 &self.html_opts,
+                None,
                 &mut row_html,
             );
             tb.table_emitted_rows = row_idx + 1;
+            batch.push_op(
+                HtmlPatchOpKind::ReplaceBlockTail,
+                id,
+                BlockKind::Table,
+                PatchSlot::TableBody,
+                true,
+                "",
+            );
             batch.push_op(
                 HtmlPatchOpKind::AppendBlockContent,
                 id,
@@ -584,17 +1067,38 @@ impl HtmlSession {
             );
         }
 
-        // 5. Seal finalized blocks (and re-render once if provisional healing changed on close)
+        // 5. Seal finalized blocks (and re-render once if provisional healing or preview changed on close)
         for idx in sealed {
+            if self.html_opts.gfm_footnotes
+                && matches!(self.stream.engine.blocks[idx].data, BlockData::FootnoteDef { .. })
+            {
+                continue;
+            }
             let id = self.stream.engine.blocks[idx].stable_id;
             let bk = block_kind_of(&self.stream.engine.blocks[idx].data);
+            let is_math_fence = self.html_opts.math_fences
+                && self.html_opts.render_mathml
+                && matches!(
+                    &self.stream.engine.blocks[idx].data,
+                    BlockData::FencedCode { lang, closed: true, .. } if lang.eq_ignore_ascii_case("math")
+                );
+            let was_preview_dirty = self.tracked.get(&id).is_some_and(|t| t.preview_dirty);
+            let needs_final_replace = !matches!(bk, BlockKind::FencedCode | BlockKind::Table)
+                || matches!(self.stream.engine.blocks[idx].data, BlockData::List { .. })
+                || is_math_fence
+                || was_preview_dirty
+                || (self.html_opts.source_positions || self.stream.engine.options.source_positions);
+
             if let Some(tb) = self.tracked.get_mut(&id) {
                 if !tb.sealed {
-                    // Re-render final non-provisional HTML for non-code/table blocks (or if SmartHeal was active)
-                    let needs_final_replace = !matches!(bk, BlockKind::FencedCode | BlockKind::Table)
-                        || matches!(self.stream.engine.blocks[idx].data, BlockData::List { .. });
+                    tb.preview_dirty = false;
                     if needs_final_replace {
                         let mut final_html = String::new();
+                        let mut tmp_fn_tracker = if self.html_opts.gfm_footnotes {
+                            Some(FootnoteTracker::default())
+                        } else {
+                            None
+                        };
                         render_block(
                             &mut self.stream.engine,
                             idx,
@@ -603,6 +1107,7 @@ impl HtmlSession {
                             strict_eventual,
                             &self.html_opts,
                             &mut self.slugger,
+                            tmp_fn_tracker.as_mut(),
                             &mut final_html,
                         );
                         batch.push_op(
@@ -623,6 +1128,16 @@ impl HtmlSession {
                             false,
                             "",
                         );
+                    } else if bk == BlockKind::Table {
+                        // Clear any live partial row from TableBody tail
+                        batch.push_op(
+                            HtmlPatchOpKind::ReplaceBlockTail,
+                            id,
+                            bk,
+                            PatchSlot::TableBody,
+                            false,
+                            "",
+                        );
                     }
                     batch.push_op(HtmlPatchOpKind::SealBlock, id, bk, PatchSlot::None, false, "");
                     tb.sealed = true;
@@ -632,6 +1147,9 @@ impl HtmlSession {
     }
 
     /// Emit ultra-low-latency live tail preview for the current incomplete line (`partial_line`).
+    /// Handles top-level FencedCode, top-level Paragraph, single-line block starters at Document tip
+    /// (`# Title`, `- item`, `> quote`, ```` ```ts ````), and open container blocks (`List`, `BlockQuote`,
+    /// `Table`, `MathBlock`, `SemanticBlock`, nested `Paragraph`) in $O(\text{active block})$ time (Issue #8).
     fn emit_partial_line_preview(&mut self, batch: &mut HtmlPatchBatch) {
         let partial = self.stream.partial_line();
         if partial.is_empty() || self.stream.engine.finished {
@@ -639,7 +1157,7 @@ impl HtmlSession {
                 batch.push_op(
                     HtmlPatchOpKind::RemoveBlock,
                     tid,
-                    BlockKind::Paragraph,
+                    self.provisional_tail_kind,
                     PatchSlot::None,
                     false,
                     "",
@@ -649,7 +1167,9 @@ impl HtmlSession {
         }
         let tip_idx = *self.stream.engine.open_stack.last().unwrap();
         match &self.stream.engine.blocks[tip_idx].data {
-            BlockData::FencedCode { fence_char, .. } if self.stream.engine.blocks[tip_idx].parent == 0 => {
+            BlockData::FencedCode { fence_char, .. }
+                if self.stream.engine.blocks[tip_idx].parent == 0 =>
+            {
                 // Suppress potential closing fence prefix (e.g. `` ` `` / `~`) to avoid closing-fence flicker!
                 let trimmed = partial.trim_start_matches(' ');
                 if !trimmed.is_empty() && trimmed.bytes().all(|b| b == *fence_char) {
@@ -660,11 +1180,13 @@ impl HtmlSession {
                 let mut tail_html = String::with_capacity(partial.len() + 16);
                 #[cfg(feature = "highlight")]
                 if self.html_opts.highlight_code {
-                    if let (Some(hl), Some(tb)) = (self.highlighter.as_ref(), self.tracked.get(&top_id))
+                    if let (Some(hl), Some(tb)) =
+                        (self.highlighter.as_ref(), self.tracked.get(&top_id))
                     {
                         if let Some(cs) = tb.code_stream.as_ref() {
                             let mut toks = Vec::new();
-                            let _ = hl.tokenize_line(cs.lang, cs.highlight_state, partial, &mut toks);
+                            let _ =
+                                hl.tokenize_line(cs.lang, cs.highlight_state, partial, &mut toks);
                             render_highlighted_line(partial, &toks, &mut tail_html);
                         } else {
                             escape_html_text(partial, &mut tail_html);
@@ -688,14 +1210,30 @@ impl HtmlSession {
                     &tail_html,
                 );
             }
-            BlockData::Paragraph { content } if self.stream.engine.blocks[tip_idx].parent == 0 => {
+            BlockData::Paragraph {
+                content,
+                line_leading_spaces,
+                ..
+            } if self.stream.engine.blocks[tip_idx].parent == 0 => {
                 let top_id = self.stream.engine.blocks[tip_idx].stable_id;
                 let mut combined = String::with_capacity(content.len() + 1 + partial.len());
                 combined.push_str(content);
                 if !combined.is_empty() {
                     combined.push('\n');
                 }
-                combined.push_str(partial.trim_start_matches([' ', '\t']));
+                let trimmed_partial = partial.trim_start_matches([' ', '\t']);
+                combined.push_str(trimmed_partial);
+                let mut lw_vec: Vec<u16> = Vec::new();
+                if self.stream.engine.options.leading_whitespace {
+                    lw_vec.extend_from_slice(line_leading_spaces);
+                    let p_spaces = partial
+                        .bytes()
+                        .take_while(|&b| b == b' ')
+                        .count()
+                        .min(self.stream.engine.options.leading_whitespace_indent)
+                        .min(u16::MAX as usize) as u16;
+                    lw_vec.push(p_spaces);
+                }
                 let mut html = String::new();
                 let mut ctx = InlineContext {
                     options: &self.stream.engine.options,
@@ -706,8 +1244,21 @@ impl HtmlSession {
                     track_unresolved: false,
                 };
                 let inlines = parse_inlines(&combined, &mut ctx);
-                write_open_tag(&mut html, "p", top_id, true, &self.html_opts);
-                render_inlines(&inlines, &self.stream.engine.options, &self.html_opts, &mut html);
+                write_open_tag(&mut html, "p", top_id, true, None, &self.html_opts);
+                let mut line_idx = 0usize;
+                if self.stream.engine.options.leading_whitespace {
+                    emit_leading_ws(&lw_vec, line_idx, &mut html);
+                }
+                render_inlines(
+                    &inlines,
+                    &self.stream.engine.options,
+                    &self.html_opts,
+                    SourceMap::None,
+                    &lw_vec,
+                    &mut line_idx,
+                    None,
+                    &mut html,
+                );
                 html.push_str("</p>\n");
                 batch.push_op(
                     HtmlPatchOpKind::ReplaceBlock,
@@ -718,32 +1269,213 @@ impl HtmlSession {
                     &html,
                 );
             }
-            BlockData::Document if !partial.trim().is_empty() => {
-                // Synthetic provisional paragraph for the brand-new first line before its first `\n`
-                let synth_id = BlockId(u32::MAX);
-                let partial_owned = String::from(partial);
-                let mut html = String::new();
-                let mut ctx = InlineContext {
-                    options: &self.stream.engine.options,
-                    refs: &mut self.stream.engine.refs,
-                    footnote_defs: &self.stream.engine.footnote_defs,
-                    block_id: synth_id,
-                    is_live_tail: true,
-                    track_unresolved: false,
-                };
-                let inlines = parse_inlines(&partial_owned, &mut ctx);
-                write_open_tag(&mut html, "p", synth_id, true, &self.html_opts);
-                render_inlines(&inlines, &self.stream.engine.options, &self.html_opts, &mut html);
-                html.push_str("</p>\n");
-                let op = if self.provisional_tail_id.is_some() {
-                    HtmlPatchOpKind::ReplaceBlock
-                } else {
-                    self.provisional_tail_id = Some(synth_id);
-                    HtmlPatchOpKind::AppendBlock
-                };
-                batch.push_op(op, synth_id, BlockKind::Paragraph, PatchSlot::None, true, &html);
+            BlockData::Table { alignments, .. }
+                if self.stream.engine.blocks[tip_idx].parent == 0 =>
+            {
+                // O(1) live partial-row preview via ReplaceBlockTail(TableBody), preserving
+                // O(row) AppendBlockContent(TableBody) when the row completes with `\n`!
+                let trimmed = partial.trim_start_matches([' ', '\t']);
+                if trimmed.is_empty()
+                    || trimmed.starts_with('>')
+                    || trimmed.starts_with('#')
+                    || trimmed.starts_with("```")
+                    || trimmed.starts_with("~~~")
+                {
+                    return;
+                }
+                let top_id = self.stream.engine.blocks[tip_idx].stable_id;
+                let aligns = alignments.clone();
+                let col_count = aligns.len();
+                let exts = self.stream.engine.options.extensions;
+                let mut cells = fastmd_core::block::split_table_row_with_ext(trimmed, exts);
+                cells.truncate(col_count);
+                while cells.len() < col_count {
+                    cells.push(String::new());
+                }
+                let mut row_html = String::new();
+                render_table_row(
+                    &mut self.stream.engine,
+                    top_id,
+                    &aligns,
+                    &cells,
+                    false,
+                    true,
+                    false,
+                    &self.html_opts,
+                    None,
+                    &mut row_html,
+                );
+                batch.push_op(
+                    HtmlPatchOpKind::ReplaceBlockTail,
+                    top_id,
+                    BlockKind::Table,
+                    PatchSlot::TableBody,
+                    true,
+                    &row_html,
+                );
             }
-            _ => {}
+            BlockData::Document => {
+                // Issue #8.1: Parse single-line block starters (`# Title`, `- item`, `> quote`,
+                // ```` ```ts ````) with an ephemeral 4-slot BlockEngine instead of flashing `<p>`.
+                let trimmed = partial.trim();
+                if trimmed.is_empty() {
+                    if let Some(tid) = self.provisional_tail_id.take() {
+                        batch.push_op(
+                            HtmlPatchOpKind::RemoveBlock,
+                            tid,
+                            self.provisional_tail_kind,
+                            PatchSlot::None,
+                            false,
+                            "",
+                        );
+                    }
+                    return;
+                }
+                // Suppress 1-2 char bare fence prefixes (`\``, `\`\``, `~`, `~~`) to prevent flicker.
+                let lead_trim = partial.trim_start_matches(' ');
+                if lead_trim.len() <= 2
+                    && (lead_trim.bytes().all(|b| b == b'`')
+                        || lead_trim.bytes().all(|b| b == b'~'))
+                {
+                    return;
+                }
+                let partial_owned = String::from(partial);
+                let mut ephem_opts = self.stream.engine.options.clone();
+                ephem_opts.require_closed_math = false;
+                let mut ephem = BlockEngine::with_capacity(ephem_opts, 4, false);
+                ephem.feed_line(&partial_owned);
+                ephem.finish();
+
+                if let Some(&first_blk) = ephem.blocks[0].children.first() {
+                    if self.html_opts.gfm_footnotes
+                        && matches!(ephem.blocks[first_blk].data, BlockData::FootnoteDef { .. })
+                    {
+                        return;
+                    }
+                    ephem.blocks[first_blk].stable_id = SYNTH_TAIL_ID;
+                    let bk = block_kind_of(&ephem.blocks[first_blk].data);
+                    let mut html = String::new();
+                    let mut tmp_slugger = self.slugger.clone();
+                    let mut tmp_fn = if self.html_opts.gfm_footnotes {
+                        Some(FootnoteTracker::default())
+                    } else {
+                        None
+                    };
+                    render_block_ref(
+                        &ephem.blocks,
+                        &ephem.options,
+                        &mut self.stream.engine.refs,
+                        &self.stream.engine.footnote_defs,
+                        first_blk,
+                        false,
+                        true,
+                        false,
+                        &self.html_opts,
+                        &mut tmp_slugger,
+                        tmp_fn.as_mut(),
+                        &mut html,
+                    );
+                    let op = if self.provisional_tail_id.is_some() {
+                        HtmlPatchOpKind::ReplaceBlock
+                    } else {
+                        self.provisional_tail_id = Some(SYNTH_TAIL_ID);
+                        HtmlPatchOpKind::AppendBlock
+                    };
+                    self.provisional_tail_kind = bk;
+                    batch.push_op(op, SYNTH_TAIL_ID, bk, PatchSlot::None, true, &html);
+                } else if let Some(tid) = self.provisional_tail_id.take() {
+                    batch.push_op(
+                        HtmlPatchOpKind::RemoveBlock,
+                        tid,
+                        self.provisional_tail_kind,
+                        PatchSlot::None,
+                        false,
+                        "",
+                    );
+                }
+            }
+            _ => {
+                // Issue #8.2: Preview incomplete lines inside open containers (`List`, `BlockQuote`,
+                // `Alert`, `Table`, `MathBlock`, `SemanticBlock`, nested `Paragraph`) in O(active block).
+                if self.stream.engine.open_stack.len() <= 1 {
+                    return;
+                }
+                let top_idx = self.stream.engine.open_stack[1];
+                if self.html_opts.gfm_footnotes
+                    && matches!(
+                        self.stream.engine.blocks[top_idx].data,
+                        BlockData::FootnoteDef { .. }
+                    )
+                {
+                    return;
+                }
+                let top_id = self.stream.engine.blocks[top_idx].stable_id;
+                let top_bk = block_kind_of(&self.stream.engine.blocks[top_idx].data);
+                let partial_owned = String::from(partial);
+
+                // Clone ONLY the contiguous tail slice belonging to the active top-level block.
+                let shift = top_idx - 1;
+                let sub_slice = &self.stream.engine.blocks[top_idx..];
+                let mut ephem_opts = self.stream.engine.options.clone();
+                ephem_opts.require_closed_math = false;
+                let mut ephem = BlockEngine::with_capacity(ephem_opts, sub_slice.len() + 4, false);
+                ephem.blocks[0].children.push(1);
+                for orig in sub_slice {
+                    let mut cloned = orig.clone();
+                    cloned.idx -= shift;
+                    if cloned.parent != 0 {
+                        cloned.parent -= shift;
+                    }
+                    for c in &mut cloned.children {
+                        *c -= shift;
+                    }
+                    ephem.blocks.push(cloned);
+                }
+                ephem.open_stack.clear();
+                ephem.open_stack.push(0);
+                for &s_idx in &self.stream.engine.open_stack[1..] {
+                    ephem.open_stack.push(s_idx - shift);
+                }
+
+                ephem.feed_line(&partial_owned);
+                ephem.finish();
+
+                if let Some(&first_blk) = ephem.blocks[0].children.first() {
+                    ephem.blocks[first_blk].stable_id = top_id;
+                    let mut html = String::new();
+                    let mut tmp_slugger = self.slugger.clone();
+                    let mut tmp_fn = if self.html_opts.gfm_footnotes {
+                        Some(FootnoteTracker::default())
+                    } else {
+                        None
+                    };
+                    render_block_ref(
+                        &ephem.blocks,
+                        &ephem.options,
+                        &mut self.stream.engine.refs,
+                        &self.stream.engine.footnote_defs,
+                        first_blk,
+                        false,
+                        true,
+                        false,
+                        &self.html_opts,
+                        &mut tmp_slugger,
+                        tmp_fn.as_mut(),
+                        &mut html,
+                    );
+                    if let Some(tb) = self.tracked.get_mut(&top_id) {
+                        tb.preview_dirty = true;
+                    }
+                    batch.push_op(
+                        HtmlPatchOpKind::ReplaceBlock,
+                        top_id,
+                        top_bk,
+                        PatchSlot::None,
+                        true,
+                        &html,
+                    );
+                }
+            }
         }
     }
 }
@@ -764,6 +1496,7 @@ fn block_kind_of(data: &BlockData) -> BlockKind {
         BlockData::Alert { .. } => BlockKind::Alert,
         BlockData::SemanticBlock { .. } => BlockKind::SemanticBlock,
         BlockData::FootnoteDef { .. } => BlockKind::FootnoteDef,
+        BlockData::Directive { .. } => BlockKind::Directive,
     }
 }
 
@@ -772,17 +1505,54 @@ fn write_open_tag(
     tag: &str,
     id: BlockId,
     provisional: bool,
+    sourcepos: Option<(u32, u32)>,
     html_opts: &HtmlRenderOptions,
 ) {
     out.push('<');
     out.push_str(tag);
     if html_opts.emit_block_ids {
-        out.push_str(&format!(" data-fmd-id=\"{}\"", id.0));
+        out.push_str(" data-fmd-id=\"");
+        push_u32(out, id.0);
+        out.push('"');
         if provisional {
             out.push_str(" data-fmd-provisional=\"true\"");
         }
     }
+    if let Some((s, e)) = sourcepos {
+        write_sourcepos_attr(out, s, e);
+    }
     out.push('>');
+}
+
+#[inline]
+fn emit_leading_ws(leading_spaces: &[u16], line_idx: usize, out: &mut String) {
+    if let Some(&count) = leading_spaces.get(line_idx) {
+        if count > 0 {
+            out.push_str("<span data-leading-whitespace=\"\">");
+            for _ in 0..count {
+                out.push(' ');
+            }
+            out.push_str("</span>");
+        }
+    }
+}
+
+#[inline]
+fn write_raw_html_node(
+    raw: &str,
+    options: &Options,
+    html_opts: &HtmlRenderOptions,
+    out: &mut String,
+) {
+    if html_opts.skip_html {
+        return;
+    }
+    if html_opts.escape_html {
+        escape_html_text(raw, out);
+        return;
+    }
+    let tagfilter = options.extensions.contains(Extensions::DISALLOWED_RAW_HTML);
+    write_sanitized_raw_html(raw, options.security, tagfilter, out);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -794,6 +1564,7 @@ fn render_block(
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
     slugger: &mut HeadingSlugger,
+    fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
     let blocks = &engine.blocks;
@@ -811,6 +1582,7 @@ fn render_block(
         track_unresolved,
         html_opts,
         slugger,
+        fn_tracker,
         out,
     );
 }
@@ -826,11 +1598,16 @@ fn render_inline_text_fast(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    source_map: SourceMap<'_>,
+    leading_spaces: &[u16],
+    fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
-    if let Some(plain) = try_plain_inline_fast_path(text, options.extensions) {
-        escape_html_text(plain, out);
-        return;
+    if leading_spaces.is_empty() {
+        if let Some(plain) = try_plain_inline_fast_path_with_options(text, options) {
+            escape_html_text(plain, out);
+            return;
+        }
     }
     let mut ctx = InlineContext {
         options,
@@ -841,7 +1618,20 @@ fn render_inline_text_fast(
         track_unresolved,
     };
     let inlines = parse_inlines(text, &mut ctx);
-    render_inlines(&inlines, options, html_opts, out);
+    let mut line_idx = 0usize;
+    if options.leading_whitespace && !leading_spaces.is_empty() {
+        emit_leading_ws(leading_spaces, line_idx, out);
+    }
+    render_inlines(
+        &inlines,
+        options,
+        html_opts,
+        source_map,
+        leading_spaces,
+        &mut line_idx,
+        fn_tracker,
+        out,
+    );
 }
 
 /// Zero-clone recursive block renderer borrowing `&[BlockNode]` separately from `&mut RefIndex`.
@@ -857,12 +1647,15 @@ fn render_block_ref(
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
     slugger: &mut HeadingSlugger,
+    mut fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
     let blk = &blocks[idx];
     let block_id = blk.stable_id;
     let is_top = blk.parent == 0;
     let emit_id = is_top && html_opts.emit_block_ids;
+    let emit_sp = html_opts.source_positions || options.source_positions;
+    let block_sp = emit_sp.then_some((blk.source_start, blk.source_end));
 
     match &blk.data {
         BlockData::Document => {
@@ -878,25 +1671,44 @@ fn render_block_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             }
         }
         BlockData::ThematicBreak => {
+            out.push_str("<hr");
             if emit_id {
-                out.push_str(&format!("<hr data-fmd-id=\"{}\" />\n", block_id.0));
-            } else {
-                out.push_str("<hr />\n");
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
             }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
+            }
+            out.push_str(" />\n");
         }
-        BlockData::Paragraph { content } => {
+        BlockData::Paragraph {
+            content,
+            line_leading_spaces,
+            line_source_offsets,
+        } => {
             if !in_tight_list {
-                if emit_id {
-                    write_open_tag(out, "p", block_id, is_live_tail, html_opts);
+                if emit_id || block_sp.is_some() {
+                    let mut opts_for_tag = html_opts.clone();
+                    if !is_top {
+                        opts_for_tag.emit_block_ids = false;
+                    }
+                    write_open_tag(out, "p", block_id, is_live_tail, block_sp, &opts_for_tag);
                 } else {
                     out.push_str("<p>");
                 }
             }
+            let smap = if emit_sp {
+                SourceMap::Lines(line_source_offsets)
+            } else {
+                SourceMap::None
+            };
             render_inline_text_fast(
                 content,
                 options,
@@ -906,13 +1718,21 @@ fn render_block_ref(
                 is_live_tail,
                 track_unresolved,
                 html_opts,
+                smap,
+                line_leading_spaces,
+                fn_tracker,
                 out,
             );
             if !in_tight_list {
                 out.push_str("</p>\n");
             }
         }
-        BlockData::Heading { level, content, .. } => {
+        BlockData::Heading {
+            level,
+            content,
+            content_source_start,
+            ..
+        } => {
             let tag = match *level {
                 1 => "h1",
                 2 => "h2",
@@ -920,6 +1740,11 @@ fn render_block_ref(
                 4 => "h4",
                 5 => "h5",
                 _ => "h6",
+            };
+            let smap = if emit_sp {
+                SourceMap::Offset(*content_source_start)
+            } else {
+                SourceMap::None
             };
             if html_opts.heading_ids {
                 let mut ctx = InlineContext {
@@ -946,20 +1771,39 @@ fn render_block_ref(
                 escape_html_text(&slug, out);
                 out.push('"');
                 if emit_id {
-                    out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                    out.push_str(" data-fmd-id=\"");
+                    push_u32(out, block_id.0);
+                    out.push('"');
                     if is_live_tail {
                         out.push_str(" data-fmd-provisional=\"true\"");
                     }
                 }
+                if let Some((s, e)) = block_sp {
+                    write_sourcepos_attr(out, s, e);
+                }
                 out.push('>');
-                render_inlines(&inlines, options, html_opts, out);
+                let mut line_idx = 0;
+                render_inlines(
+                    &inlines,
+                    options,
+                    html_opts,
+                    smap,
+                    &[],
+                    &mut line_idx,
+                    fn_tracker,
+                    out,
+                );
                 out.push_str("</");
                 out.push_str(tag);
                 out.push_str(">\n");
                 return;
             }
-            if emit_id {
-                write_open_tag(out, tag, block_id, is_live_tail, html_opts);
+            if emit_id || block_sp.is_some() {
+                let mut opts_for_tag = html_opts.clone();
+                if !is_top {
+                    opts_for_tag.emit_block_ids = false;
+                }
+                write_open_tag(out, tag, block_id, is_live_tail, block_sp, &opts_for_tag);
             } else {
                 out.push('<');
                 out.push_str(tag);
@@ -974,6 +1818,9 @@ fn render_block_ref(
                 is_live_tail,
                 track_unresolved,
                 html_opts,
+                smap,
+                &[],
+                fn_tracker,
                 out,
             );
             out.push_str("</");
@@ -981,42 +1828,81 @@ fn render_block_ref(
             out.push_str(">\n");
         }
         BlockData::FencedCode {
+            info,
             lang,
             title,
             fence_kind,
             content,
+            closed,
             ..
         } => {
+            // Issue #5.3: Render closed ```math fences as display MathML when `math_fences` & `render_mathml` are enabled.
+            #[cfg(feature = "math")]
+            if html_opts.math_fences
+                && html_opts.render_mathml
+                && *closed
+                && lang.eq_ignore_ascii_case("math")
+            {
+                fastmd_math::tex_to_mathml_into(
+                    content.trim(),
+                    true,
+                    html_opts.mathml_aria_label,
+                    block_sp,
+                    out,
+                );
+                out.push('\n');
+                return;
+            }
+            #[cfg(not(feature = "math"))]
+            let _ = closed;
+
             if *fence_kind == FenceKind::Diagram {
                 out.push_str("<div class=\"fastmd-diagram\" data-lang=\"");
                 escape_html_text(lang, out);
                 out.push('"');
                 if emit_id {
-                    out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                    out.push_str(" data-fmd-id=\"");
+                    push_u32(out, block_id.0);
+                    out.push('"');
+                }
+                if let Some((s, e)) = block_sp {
+                    write_sourcepos_attr(out, s, e);
                 }
                 out.push('>');
                 escape_html_text(content, out);
                 out.push_str("</div>\n");
                 return;
             }
+            out.push_str("<pre");
             if emit_id {
-                out.push_str(&format!("<pre data-fmd-id=\"{}\"", block_id.0));
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
                 if let Some(t) = title {
                     out.push_str(" data-title=\"");
                     escape_html_text(t, out);
                     out.push('"');
                 }
-                out.push('>');
-            } else {
-                out.push_str("<pre>");
             }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
+            }
+            out.push_str("><code");
             if !lang.is_empty() {
-                out.push_str("<code class=\"language-");
+                out.push_str(" class=\"language-");
                 escape_html_text(lang, out);
-                out.push_str("\">");
-            } else {
-                out.push_str("<code>");
+                out.push('"');
             }
+            // Issue #9.8: Emit fenced code info text after language as `data-meta="..."`.
+            if html_opts.code_meta {
+                let meta = info.get(lang.len()..).map(str::trim).unwrap_or("");
+                if !meta.is_empty() {
+                    out.push_str(" data-meta=\"");
+                    escape_html_text(meta, out);
+                    out.push('"');
+                }
+            }
+            out.push('>');
             #[cfg(feature = "highlight")]
             if html_opts.highlight_code {
                 let hl = fastmd_highlight::DefaultHighlighter::new();
@@ -1044,21 +1930,36 @@ fn render_block_ref(
             out.push_str("</code></pre>\n");
         }
         BlockData::IndentedCode { content } => {
+            out.push_str("<pre");
             if emit_id {
-                out.push_str(&format!("<pre data-fmd-id=\"{}\"><code>", block_id.0));
-            } else {
-                out.push_str("<pre><code>");
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
             }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
+            }
+            out.push_str("><code>");
             escape_html_text(content, out);
             out.push_str("</code></pre>\n");
         }
         BlockData::HtmlBlock { content, .. } => {
-            let tagfilter = options.extensions.contains(Extensions::DISALLOWED_RAW_HTML);
-            write_sanitized_raw_html(content, options.security, tagfilter, out);
+            write_raw_html_node(content, options, html_opts, out);
         }
         BlockData::BlockQuote => {
-            if emit_id {
-                write_open_tag(out, "blockquote", block_id, is_live_tail, html_opts);
+            if emit_id || block_sp.is_some() {
+                let mut opts_for_tag = html_opts.clone();
+                if !is_top {
+                    opts_for_tag.emit_block_ids = false;
+                }
+                write_open_tag(
+                    out,
+                    "blockquote",
+                    block_id,
+                    is_live_tail,
+                    block_sp,
+                    &opts_for_tag,
+                );
                 out.push('\n');
             } else {
                 out.push_str("<blockquote>\n");
@@ -1075,6 +1976,7 @@ fn render_block_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             }
@@ -1088,11 +1990,18 @@ fn render_block_ref(
                 AlertKind::Warning => "warning",
                 AlertKind::Caution => "caution",
             };
-            out.push_str(&format!(
-                "<div class=\"fastmd-alert fastmd-alert-{name}\" data-alert=\"{name}\""
-            ));
+            out.push_str("<div class=\"fastmd-alert fastmd-alert-");
+            out.push_str(name);
+            out.push_str("\" data-alert=\"");
+            out.push_str(name);
+            out.push('"');
             if emit_id {
-                out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
+            }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
             }
             out.push_str(">\n");
             for &c in &blk.children {
@@ -1107,6 +2016,7 @@ fn render_block_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             }
@@ -1117,8 +2027,12 @@ fn render_block_ref(
         } => {
             match *kind {
                 ListKind::Bullet => {
-                    if emit_id {
-                        write_open_tag(out, "ul", block_id, is_live_tail, html_opts);
+                    if emit_id || block_sp.is_some() {
+                        let mut opts_for_tag = html_opts.clone();
+                        if !is_top {
+                            opts_for_tag.emit_block_ids = false;
+                        }
+                        write_open_tag(out, "ul", block_id, is_live_tail, block_sp, &opts_for_tag);
                         out.push('\n');
                     } else {
                         out.push_str("<ul>\n");
@@ -1127,10 +2041,17 @@ fn render_block_ref(
                 ListKind::Ordered => {
                     out.push_str("<ol");
                     if *start != 1 {
-                        out.push_str(&format!(" start=\"{start}\""));
+                        out.push_str(" start=\"");
+                        push_u32(out, *start);
+                        out.push('"');
                     }
                     if emit_id {
-                        out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                        out.push_str(" data-fmd-id=\"");
+                        push_u32(out, block_id.0);
+                        out.push('"');
+                    }
+                    if let Some((s, e)) = block_sp {
+                        write_sourcepos_attr(out, s, e);
                     }
                     out.push_str(">\n");
                 }
@@ -1147,6 +2068,7 @@ fn render_block_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             }
@@ -1167,6 +2089,7 @@ fn render_block_ref(
                 track_unresolved,
                 html_opts,
                 slugger,
+                fn_tracker,
                 out,
             );
         }
@@ -1175,8 +2098,19 @@ fn render_block_ref(
             header,
             rows,
         } => {
-            if emit_id {
-                write_open_tag(out, "table", block_id, is_live_tail, html_opts);
+            if emit_id || block_sp.is_some() {
+                let mut opts_for_tag = html_opts.clone();
+                if !is_top {
+                    opts_for_tag.emit_block_ids = false;
+                }
+                write_open_tag(
+                    out,
+                    "table",
+                    block_id,
+                    is_live_tail,
+                    block_sp,
+                    &opts_for_tag,
+                );
                 out.push('\n');
             } else {
                 out.push_str("<table>\n");
@@ -1193,6 +2127,7 @@ fn render_block_ref(
                 is_live_tail,
                 track_unresolved,
                 html_opts,
+                fn_tracker.as_deref_mut(),
                 out,
             );
             out.push_str("</thead>\n");
@@ -1210,6 +2145,7 @@ fn render_block_ref(
                         is_live_tail,
                         track_unresolved,
                         html_opts,
+                        fn_tracker.as_deref_mut(),
                         out,
                     );
                 }
@@ -1221,13 +2157,24 @@ fn render_block_ref(
             let trimmed = content.trim();
             #[cfg(feature = "math")]
             if html_opts.render_mathml {
-                out.push_str(&fastmd_math::tex_to_mathml(trimmed, true));
+                fastmd_math::tex_to_mathml_into(
+                    trimmed,
+                    true,
+                    html_opts.mathml_aria_label,
+                    block_sp,
+                    out,
+                );
                 out.push('\n');
                 return;
             }
             out.push_str("<div class=\"fastmd-math\" data-math-style=\"display\"");
             if emit_id {
-                out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
+            }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
             }
             out.push('>');
             escape_html_text(trimmed, out);
@@ -1253,7 +2200,12 @@ fn render_block_ref(
                 out.push('"');
             }
             if emit_id {
-                out.push_str(&format!(" data-fmd-id=\"{}\"", block_id.0));
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
+            }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
             }
             out.push_str(">\n");
             if *raw_mode {
@@ -1276,6 +2228,7 @@ fn render_block_ref(
                         track_unresolved,
                         html_opts,
                         slugger,
+                        fn_tracker.as_deref_mut(),
                         out,
                     );
                 }
@@ -1283,6 +2236,10 @@ fn render_block_ref(
             out.push_str("</div>\n");
         }
         BlockData::FootnoteDef { label } => {
+            if html_opts.gfm_footnotes {
+                // Collected into `<section data-footnotes="">` at document end (Issue #3).
+                return;
+            }
             out.push_str("<div class=\"fastmd-footnote-def\" id=\"fn-");
             escape_html_text(label, out);
             out.push_str("\">\n");
@@ -1298,6 +2255,40 @@ fn render_block_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
+            }
+            out.push_str("</div>\n");
+        }
+        BlockData::Directive { name, label, attrs } => {
+            out.push_str("<div data-directive=\"");
+            escape_html_text(name, out);
+            out.push_str("\" data-attributes=\"");
+            write_json_attrs_html(attrs, out);
+            out.push('"');
+            if emit_id {
+                out.push_str(" data-fmd-id=\"");
+                push_u32(out, block_id.0);
+                out.push('"');
+            }
+            if let Some((s, e)) = block_sp {
+                write_sourcepos_attr(out, s, e);
+            }
+            out.push('>');
+            if !label.is_empty() {
+                render_inline_text_fast(
+                    label,
+                    options,
+                    refs,
+                    footnote_defs,
+                    block_id,
+                    is_live_tail,
+                    track_unresolved,
+                    html_opts,
+                    SourceMap::None,
+                    &[],
+                    fn_tracker,
                     out,
                 );
             }
@@ -1318,20 +2309,35 @@ fn render_list_item_ref(
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
     slugger: &mut HeadingSlugger,
+    mut fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
-    let task_checked = match &blocks[item_idx].data {
-        BlockData::ListItem { task_checked, .. } => *task_checked,
-        _ => None,
+    let emit_sp = html_opts.source_positions || options.source_positions;
+    let item_sp = emit_sp.then_some((blocks[item_idx].source_start, blocks[item_idx].source_end));
+    let (task_checked, task_extra_ws) = match &blocks[item_idx].data {
+        BlockData::ListItem {
+            task_checked,
+            task_extra_ws,
+            ..
+        } => (*task_checked, task_extra_ws.as_str()),
+        _ => (None, ""),
     };
     let children = &blocks[item_idx].children;
     if children.is_empty() {
-        out.push_str("<li></li>\n");
+        out.push_str("<li");
+        if let Some((s, e)) = item_sp {
+            write_sourcepos_attr(out, s, e);
+        }
+        out.push_str("></li>\n");
         return;
     }
 
     let first_is_para = matches!(blocks[children[0]].data, BlockData::Paragraph { .. });
-    out.push_str("<li>");
+    out.push_str("<li");
+    if let Some((s, e)) = item_sp {
+        write_sourcepos_attr(out, s, e);
+    }
+    out.push('>');
     if !tight || !first_is_para {
         out.push('\n');
     }
@@ -1346,6 +2352,7 @@ fn render_list_item_ref(
             };
             if tight && child_is_para {
                 out.push_str(checkbox);
+                out.push_str(task_extra_ws);
                 render_block_ref(
                     blocks,
                     options,
@@ -1357,11 +2364,13 @@ fn render_list_item_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             } else if child_is_para {
                 out.push_str("<p>");
                 out.push_str(checkbox);
+                out.push_str(task_extra_ws);
                 render_block_ref(
                     blocks,
                     options,
@@ -1373,11 +2382,13 @@ fn render_list_item_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
                 out.push_str("</p>\n");
             } else {
                 out.push_str(checkbox);
+                out.push_str(task_extra_ws);
                 render_block_ref(
                     blocks,
                     options,
@@ -1389,6 +2400,7 @@ fn render_list_item_ref(
                     track_unresolved,
                     html_opts,
                     slugger,
+                    fn_tracker.as_deref_mut(),
                     out,
                 );
             }
@@ -1408,6 +2420,7 @@ fn render_list_item_ref(
                 track_unresolved,
                 html_opts,
                 slugger,
+                fn_tracker.as_deref_mut(),
                 out,
             );
         }
@@ -1426,6 +2439,7 @@ fn render_table_row(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
     render_table_row_ref(
@@ -1439,6 +2453,7 @@ fn render_table_row(
         is_live_tail,
         track_unresolved,
         html_opts,
+        fn_tracker,
         out,
     );
 }
@@ -1455,6 +2470,7 @@ fn render_table_row_ref(
     is_live_tail: bool,
     track_unresolved: bool,
     html_opts: &HtmlRenderOptions,
+    mut fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
     let tag = if is_header { "th" } else { "td" };
@@ -1478,6 +2494,9 @@ fn render_table_row_ref(
             is_live_tail,
             track_unresolved,
             html_opts,
+            SourceMap::None,
+            &[],
+            fn_tracker.as_deref_mut(),
             out,
         );
         out.push_str("</");
@@ -1487,13 +2506,18 @@ fn render_table_row_ref(
     out.push_str("</tr>\n");
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_inlines(
     inlines: &[Inline<'_>],
     options: &Options,
     html_opts: &HtmlRenderOptions,
+    source_map: SourceMap<'_>,
+    leading_spaces: &[u16],
+    line_idx: &mut usize,
+    mut fn_tracker: Option<&mut FootnoteTracker>,
     out: &mut String,
 ) {
-    let tagfilter = options.extensions.contains(Extensions::DISALLOWED_RAW_HTML);
+    let emit_sp = html_opts.source_positions || options.source_positions;
 
     for node in inlines {
         match node {
@@ -1504,8 +2528,18 @@ fn render_inlines(
                 } else {
                     out.push('\n');
                 }
+                *line_idx += 1;
+                if options.leading_whitespace && !leading_spaces.is_empty() {
+                    emit_leading_ws(leading_spaces, *line_idx, out);
+                }
             }
-            Inline::HardBreak => out.push_str("<br />\n"),
+            Inline::HardBreak => {
+                out.push_str("<br />\n");
+                *line_idx += 1;
+                if options.leading_whitespace && !leading_spaces.is_empty() {
+                    emit_leading_ws(leading_spaces, *line_idx, out);
+                }
+            }
             Inline::CodeSpan { code, provisional } => {
                 if *provisional && html_opts.emit_block_ids {
                     out.push_str("<code data-fmd-provisional=\"true\">");
@@ -1524,7 +2558,16 @@ fn render_inlines(
                 } else {
                     out.push_str("<em>");
                 }
-                render_inlines(children, options, html_opts, out);
+                render_inlines(
+                    children,
+                    options,
+                    html_opts,
+                    source_map,
+                    leading_spaces,
+                    line_idx,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
                 out.push_str("</em>");
             }
             Inline::Strong {
@@ -1536,7 +2579,16 @@ fn render_inlines(
                 } else {
                     out.push_str("<strong>");
                 }
-                render_inlines(children, options, html_opts, out);
+                render_inlines(
+                    children,
+                    options,
+                    html_opts,
+                    source_map,
+                    leading_spaces,
+                    line_idx,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
                 out.push_str("</strong>");
             }
             Inline::Strikethrough {
@@ -1548,7 +2600,16 @@ fn render_inlines(
                 } else {
                     out.push_str("<del>");
                 }
-                render_inlines(children, options, html_opts, out);
+                render_inlines(
+                    children,
+                    options,
+                    html_opts,
+                    source_map,
+                    leading_spaces,
+                    line_idx,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
                 out.push_str("</del>");
             }
             Inline::Link {
@@ -1556,20 +2617,31 @@ fn render_inlines(
                 title,
                 children,
                 provisional,
+                span,
             } => {
                 if *provisional {
                     out.push_str("<span class=\"fastmd-link-provisional\" data-fmd-provisional=\"true\">");
-                    render_inlines(children, options, html_opts, out);
+                    render_inlines(
+                        children,
+                        options,
+                        html_opts,
+                        source_map,
+                        leading_spaces,
+                        line_idx,
+                        fn_tracker.as_deref_mut(),
+                        out,
+                    );
                     out.push_str("</span>");
                     continue;
                 }
-                let safe_href = if is_safe_url(url, options.security) {
-                    let mut encoded = String::with_capacity(url.len());
-                    percent_encode_url(url, &mut encoded);
-                    encoded
-                } else {
-                    String::new()
-                };
+                let safe_href =
+                    if is_safe_url_with_options(url, options.security, options.windows_paths) {
+                        let mut encoded = String::with_capacity(url.len());
+                        percent_encode_url_with_options(url, options.windows_paths, &mut encoded);
+                        encoded
+                    } else {
+                        String::new()
+                    };
                 out.push_str("<a href=\"");
                 escape_html_text(&safe_href, out);
                 out.push('"');
@@ -1581,8 +2653,22 @@ fn render_inlines(
                 if html_opts.external_link_rel && options.security == SecurityProfile::StrictAi {
                     out.push_str(" rel=\"noopener noreferrer\"");
                 }
+                if emit_sp {
+                    if let Some((s, e)) = span.and_then(|sp| source_map.map(sp)) {
+                        write_sourcepos_attr(out, s, e);
+                    }
+                }
                 out.push('>');
-                render_inlines(children, options, html_opts, out);
+                render_inlines(
+                    children,
+                    options,
+                    html_opts,
+                    source_map,
+                    leading_spaces,
+                    line_idx,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
                 out.push_str("</a>");
             }
             Inline::Image {
@@ -1590,6 +2676,7 @@ fn render_inlines(
                 title,
                 alt_children,
                 provisional,
+                span,
             } => {
                 let mut alt = String::new();
                 extract_plain_text(alt_children, &mut alt);
@@ -1599,10 +2686,19 @@ fn render_inlines(
                     out.push_str("</span>");
                     continue;
                 }
-                match evaluate_image_url(url, options.security, &options.image_policy) {
+                match evaluate_image_url_with_options(
+                    url,
+                    options.security,
+                    &options.image_policy,
+                    options.windows_paths,
+                ) {
                     ImageDecision::Allow(final_url) => {
                         let mut encoded = String::with_capacity(final_url.len());
-                        percent_encode_url(&final_url, &mut encoded);
+                        percent_encode_url_with_options(
+                            &final_url,
+                            options.windows_paths,
+                            &mut encoded,
+                        );
                         out.push_str("<img src=\"");
                         escape_html_text(&encoded, out);
                         out.push_str("\" alt=\"");
@@ -1612,6 +2708,11 @@ fn render_inlines(
                             out.push_str(" title=\"");
                             escape_html_text(t, out);
                             out.push('"');
+                        }
+                        if emit_sp {
+                            if let Some((s, e)) = span.and_then(|sp| source_map.map(sp)) {
+                                write_sourcepos_attr(out, s, e);
+                            }
                         }
                         out.push_str(" />");
                     }
@@ -1623,37 +2724,91 @@ fn render_inlines(
                 }
             }
             Inline::HtmlInline(raw) => {
-                write_sanitized_raw_html(raw, options.security, tagfilter, out);
+                write_raw_html_node(raw, options, html_opts, out);
             }
-            Inline::InlineMath { tex, provisional } => {
+            Inline::InlineMath {
+                tex,
+                provisional,
+                span,
+            } => {
+                let mapped_sp = if emit_sp {
+                    span.and_then(|sp| source_map.map(sp))
+                } else {
+                    None
+                };
                 #[cfg(feature = "math")]
                 if html_opts.render_mathml && !provisional {
-                    out.push_str(&fastmd_math::tex_to_mathml(tex, false));
+                    fastmd_math::tex_to_mathml_into(
+                        tex,
+                        false,
+                        html_opts.mathml_aria_label,
+                        mapped_sp,
+                        out,
+                    );
                     continue;
                 }
                 out.push_str("<span class=\"fastmd-math\" data-math-style=\"inline\"");
                 if *provisional {
                     out.push_str(" data-fmd-provisional=\"true\"");
                 }
+                if let Some((s, e)) = mapped_sp {
+                    write_sourcepos_attr(out, s, e);
+                }
                 out.push('>');
                 escape_html_text(tex, out);
                 out.push_str("</span>");
             }
-            Inline::DisplayMath { tex, provisional } => {
+            Inline::DisplayMath {
+                tex,
+                provisional,
+                span,
+            } => {
+                let mapped_sp = if emit_sp {
+                    span.and_then(|sp| source_map.map(sp))
+                } else {
+                    None
+                };
                 #[cfg(feature = "math")]
                 if html_opts.render_mathml && !provisional {
-                    out.push_str(&fastmd_math::tex_to_mathml(tex, true));
+                    fastmd_math::tex_to_mathml_into(
+                        tex,
+                        true,
+                        html_opts.mathml_aria_label,
+                        mapped_sp,
+                        out,
+                    );
                     continue;
                 }
                 out.push_str("<span class=\"fastmd-math\" data-math-style=\"display\"");
                 if *provisional {
                     out.push_str(" data-fmd-provisional=\"true\"");
                 }
+                if let Some((s, e)) = mapped_sp {
+                    write_sourcepos_attr(out, s, e);
+                }
                 out.push('>');
                 escape_html_text(tex, out);
                 out.push_str("</span>");
             }
             Inline::FootnoteRef { label } => {
+                if html_opts.gfm_footnotes {
+                    if let Some(tracker) = fn_tracker.as_deref_mut() {
+                        let norm = normalize_label(label);
+                        let (num, count) = tracker.cite(&norm);
+                        out.push_str("<sup class=\"footnote-ref\"><a href=\"#fn-");
+                        push_u32(out, num);
+                        out.push_str("\" id=\"fnref-");
+                        push_u32(out, num);
+                        if count > 1 {
+                            out.push('-');
+                            push_u32(out, count);
+                        }
+                        out.push_str("\" data-footnote-ref=\"\">");
+                        push_u32(out, num);
+                        out.push_str("</a></sup>");
+                        continue;
+                    }
+                }
                 out.push_str("<sup class=\"fastmd-footnote-ref\"><a href=\"#fn-");
                 escape_html_text(label, out);
                 out.push_str("\">");
@@ -1666,6 +2821,35 @@ fn render_inlines(
                 out.push_str("\">[");
                 escape_html_text(text, out);
                 out.push_str("]</sup>");
+            }
+            Inline::Directive {
+                name,
+                children,
+                attrs,
+                span,
+            } => {
+                out.push_str("<span data-directive=\"");
+                escape_html_text(name, out);
+                out.push_str("\" data-attributes=\"");
+                write_json_attrs_html(attrs, out);
+                out.push('"');
+                if emit_sp {
+                    if let Some((s, e)) = span.and_then(|sp| source_map.map(sp)) {
+                        write_sourcepos_attr(out, s, e);
+                    }
+                }
+                out.push('>');
+                render_inlines(
+                    children,
+                    options,
+                    html_opts,
+                    source_map,
+                    leading_spaces,
+                    line_idx,
+                    fn_tracker.as_deref_mut(),
+                    out,
+                );
+                out.push_str("</span>");
             }
         }
     }

@@ -32,6 +32,19 @@ export const Flags = {
   BlockExternalImages: 1 << 4,
   ExternalLinkRel: 1 << 5,
   NoBlockIds: 1 << 6,
+  GfmFootnotes: 1 << 7,
+  MathFences: 1 << 8,
+  MathmlAriaLabel: 1 << 9,
+  RequireClosedMath: 1 << 10,
+  SourcePositions: 1 << 11,
+  CjkFriendly: 1 << 12,
+  NoSingleTilde: 1 << 13,
+  WindowsPaths: 1 << 14,
+  AutolinkBoundaries: 1 << 15,
+  LeadingWhitespace: 1 << 16,
+  CodeMeta: 1 << 17,
+  EscapeHtml: 1 << 18,
+  SkipHtml: 1 << 19,
 } as const;
 
 export interface FastMdWasmExports {
@@ -49,9 +62,13 @@ export interface FastMdWasmExports {
     security: number,
     flags: number
   ): number;
+  fmd_wasm_session_set_directives?(sess: number, ptr: number, len: number): void;
+  fmd_wasm_session_set_leading_whitespace_indent?(sess: number, indent: number): void;
+  fmd_wasm_session_open_block_start?(sess: number): number;
   fmd_wasm_session_push(sess: number, ptr: number, len: number): bigint;
   fmd_wasm_session_finish(sess: number): bigint;
   fmd_wasm_session_free(sess: number): void;
+  fmd_wasm_set_static_directives?(ptr: number, len: number): void;
   fmd_wasm_render_html(
     ptr: number,
     len: number,
@@ -61,6 +78,13 @@ export interface FastMdWasmExports {
     mathml: number
   ): bigint;
   fmd_wasm_render_html_ex?(
+    ptr: number,
+    len: number,
+    preset: number,
+    security: number,
+    flags: number
+  ): bigint;
+  fmd_wasm_render_html_reuse?(
     ptr: number,
     len: number,
     preset: number,
@@ -84,6 +108,36 @@ export interface SessionOptions {
   externalLinkRel?: boolean;
   /** Emit `data-fmd-id` attributes on top-level streamed blocks (default: true for sessions). */
   emitBlockIds?: boolean;
+  /** Collect cited footnotes into GFM `<section data-footnotes="">` with numbering and backrefs. */
+  gfmFootnotes?: boolean;
+  /** Render closed ```` ```math ```` fenced code blocks as display MathML when `mathml` is true. */
+  mathFences?: boolean;
+  /** Emit `role="img" aria-label="..."` with the raw TeX source on `<math>` elements. */
+  mathmlAriaLabel?: boolean;
+  /** Demote unclosed block math (`$$` / `\[`) back to paragraphs on finalization. */
+  requireClosedMath?: boolean;
+  /** Track and emit UTF-8 `data-sourcepos="<start>-<end>"` byte spans on blocks & inline elements. */
+  sourcePositions?: boolean;
+  /** Enable CJK-friendly `*`/`~` emphasis/strikethrough flanking rules. */
+  cjkFriendly?: boolean;
+  /** Allow single-tilde `~x~` strikethrough (default: true; set false to require `~~x~~`). */
+  singleTildeStrikethrough?: boolean;
+  /** Preserve backslashes in Windows drive (`C:\...`) and UNC (`\\HOST\...`) paths & bare `%` in URLs. */
+  windowsPaths?: boolean;
+  /** Stop bare URLs at CJK/Arabic punctuation, support IPv6 `[::1]`, and keep unclosed trailing `_`/`~`. */
+  autolinkBoundaries?: boolean;
+  /** Wrap leading paragraph-line spaces in `<span data-leading-whitespace="">`. */
+  leadingWhitespace?: boolean;
+  /** Maximum leading spaces preserved per paragraph line when `leadingWhitespace` is true (default: 3). */
+  leadingWhitespaceIndent?: number;
+  /** Allowlisted remark-style directive names (`:name[label]{attrs}` / `::name[label]{attrs}`). */
+  directives?: string[];
+  /** Emit fenced code info text after language identifier as `data-meta="..."` on `<code>`. */
+  codeMeta?: boolean;
+  /** Escape raw HTML blocks and inline HTML tags as literal text. */
+  escapeHtml?: boolean;
+  /** Drop raw HTML blocks and inline HTML tags completely. */
+  skipHtml?: boolean;
 }
 
 export function encodeSessionFlags(opts: SessionOptions = {}, isStatic = false): number {
@@ -95,6 +149,19 @@ export function encodeSessionFlags(opts: SessionOptions = {}, isStatic = false):
   if (opts.blockExternalImages) flags |= Flags.BlockExternalImages;
   if (opts.externalLinkRel) flags |= Flags.ExternalLinkRel;
   if (isStatic || opts.emitBlockIds === false) flags |= Flags.NoBlockIds;
+  if (opts.gfmFootnotes) flags |= Flags.GfmFootnotes;
+  if (opts.mathFences) flags |= Flags.MathFences;
+  if (opts.mathmlAriaLabel) flags |= Flags.MathmlAriaLabel;
+  if (opts.requireClosedMath) flags |= Flags.RequireClosedMath;
+  if (opts.sourcePositions) flags |= Flags.SourcePositions;
+  if (opts.cjkFriendly) flags |= Flags.CjkFriendly;
+  if (opts.singleTildeStrikethrough === false) flags |= Flags.NoSingleTilde;
+  if (opts.windowsPaths) flags |= Flags.WindowsPaths;
+  if (opts.autolinkBoundaries) flags |= Flags.AutolinkBoundaries;
+  if (opts.leadingWhitespace) flags |= Flags.LeadingWhitespace;
+  if (opts.codeMeta) flags |= Flags.CodeMeta;
+  if (opts.escapeHtml) flags |= Flags.EscapeHtml;
+  if (opts.skipHtml) flags |= Flags.SkipHtml;
   return flags >>> 0;
 }
 
@@ -105,6 +172,7 @@ export class FastMdWasm {
   readonly exports: FastMdWasmExports;
   private scratchPtr = 0;
   private scratchCap = 0;
+  private activeStaticDirectives = "";
 
   private constructor(exports: FastMdWasmExports) {
     this.exports = exports;
@@ -117,6 +185,21 @@ export class FastMdWasm {
       wasmSource instanceof WebAssembly.Module
         ? await WebAssembly.instantiate(wasmSource, {})
         : (await WebAssembly.instantiate(wasmSource, {})).instance;
+    return new FastMdWasm(inst.exports as unknown as FastMdWasmExports);
+  }
+
+  /**
+   * Synchronous WASM instantiation for React render paths, Node.js utilities,
+   * and environments that already hold a `WebAssembly.Module` or `BufferSource` (Issue #6.1).
+   */
+  static instantiateSync(
+    wasmSource: BufferSource | WebAssembly.Module
+  ): FastMdWasm {
+    const mod =
+      wasmSource instanceof WebAssembly.Module
+        ? wasmSource
+        : new WebAssembly.Module(wasmSource);
+    const inst = new WebAssembly.Instance(mod, {});
     return new FastMdWasm(inst.exports as unknown as FastMdWasmExports);
   }
 
@@ -159,9 +242,34 @@ export class FastMdWasm {
   }
 
   renderHtml(markdown: string, opts: SessionOptions = {}): string {
+    const csv = opts.directives?.length ? opts.directives.join(",") : "";
+    if (csv !== this.activeStaticDirectives && this.exports.fmd_wasm_set_static_directives) {
+      if (csv.length > 0) {
+        const [dPtr, dLen] = this.writeChunk(csv);
+        this.exports.fmd_wasm_set_static_directives(dPtr, dLen);
+      } else {
+        this.exports.fmd_wasm_set_static_directives(0, 0);
+      }
+      this.activeStaticDirectives = csv;
+    }
+
     const [inPtr, inLen] = this.writeChunk(markdown);
     const preset = opts.preset ?? Preset.Ai;
     const security = opts.security ?? SecurityProfile.PresetDefault;
+
+    // Fast path (Issue #6.2): reuse internal WASM HTML buffer with 0 alloc/copy/dealloc per call.
+    if (this.exports.fmd_wasm_render_html_reuse) {
+      const packed = this.exports.fmd_wasm_render_html_reuse(
+        inPtr,
+        inLen,
+        preset,
+        security,
+        encodeSessionFlags(opts, true)
+      );
+      const view = this.unpackSlice(packed);
+      return view.byteLength === 0 ? "" : decoder.decode(view);
+    }
+
     const packed = this.exports.fmd_wasm_render_html_ex
       ? this.exports.fmd_wasm_render_html_ex(
           inPtr,
@@ -209,6 +317,32 @@ export class WasmHtmlSession {
           opts.highlight === false ? 0 : 1,
           opts.mathml ? 1 : 0
         );
+
+    if (opts.directives?.length && wasm.exports.fmd_wasm_session_set_directives) {
+      const [dPtr, dLen] = wasm.writeChunk(opts.directives.join(","));
+      wasm.exports.fmd_wasm_session_set_directives(this.handle, dPtr, dLen);
+    }
+    if (
+      opts.leadingWhitespaceIndent !== undefined &&
+      wasm.exports.fmd_wasm_session_set_leading_whitespace_indent
+    ) {
+      wasm.exports.fmd_wasm_session_set_leading_whitespace_indent(
+        this.handle,
+        opts.leadingWhitespaceIndent >>> 0
+      );
+    }
+  }
+
+  /**
+   * Return the UTF-8 byte offset where the current open top-level block began,
+   * or `null` when no top-level block is currently open (Issue #8.3).
+   */
+  openBlockStart(): number | null {
+    if (this.handle === 0 || !this.wasm.exports.fmd_wasm_session_open_block_start) {
+      return null;
+    }
+    const off = this.wasm.exports.fmd_wasm_session_open_block_start(this.handle) >>> 0;
+    return off === 0xffffffff ? null : off;
   }
 
   /** Push chunk bytes and return a zero-copy FMD1 linear-memory view (valid until next push/finish/free). */
@@ -239,4 +373,39 @@ export class WasmHtmlSession {
       this.handle = 0;
     }
   }
+}
+
+let defaultWasmInstance: FastMdWasm | null = null;
+
+/** Asynchronously initialize the default singleton `FastMdWasm` instance. */
+export async function init(
+  wasmSource: BufferSource | WebAssembly.Module
+): Promise<FastMdWasm> {
+  defaultWasmInstance = await FastMdWasm.instantiate(wasmSource);
+  return defaultWasmInstance;
+}
+
+/** Synchronously initialize the default singleton `FastMdWasm` instance (Issue #6.1). */
+export function initSync(
+  wasmSource: BufferSource | WebAssembly.Module
+): FastMdWasm {
+  defaultWasmInstance = FastMdWasm.instantiateSync(wasmSource);
+  return defaultWasmInstance;
+}
+
+function requireInstance(): FastMdWasm {
+  if (!defaultWasmInstance) {
+    throw new Error("fastmd WASM not initialized; call init() or initSync() first");
+  }
+  return defaultWasmInstance;
+}
+
+/** Synchronously render Markdown to HTML using the initialized singleton WASM instance. */
+export function renderToHtml(markdown: string, opts: SessionOptions = {}): string {
+  return requireInstance().renderHtml(markdown, opts);
+}
+
+/** Synchronously create a streaming `WasmHtmlSession` using the initialized singleton WASM instance. */
+export function createHtmlSession(opts: SessionOptions = {}): WasmHtmlSession {
+  return requireInstance().createSession(opts);
 }

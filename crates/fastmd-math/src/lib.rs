@@ -11,17 +11,48 @@ use alloc::vec::Vec;
 
 /// Convert a TeX expression into clean HTML5 MathML Core markup.
 pub fn tex_to_mathml(tex: &str, display: bool) -> String {
-    let mut out = String::with_capacity(tex.len() * 3 + 32);
+    tex_to_mathml_with_options(tex, display, false)
+}
+
+/// Convert a TeX expression into HTML5 MathML Core markup with optional
+/// `role="img" aria-label="..."` accessibility/copy attribute.
+pub fn tex_to_mathml_with_options(tex: &str, display: bool, emit_aria_label: bool) -> String {
+    let mut out = String::with_capacity(tex.len() * 3 + 48);
+    tex_to_mathml_into(tex, display, emit_aria_label, None, &mut out);
+    out
+}
+
+/// Render MathML directly into an existing `String` buffer with optional `data-sourcepos`
+/// and `role="img" aria-label="..."`.
+pub fn tex_to_mathml_into(
+    tex: &str,
+    display: bool,
+    emit_aria_label: bool,
+    sourcepos: Option<(u32, u32)>,
+    out: &mut String,
+) {
+    out.push_str("<math");
     if display {
-        out.push_str("<math display=\"block\" xmlns=\"http://www.w3.org/1998/Math/MathML\">");
-    } else {
-        out.push_str("<math xmlns=\"http://www.w3.org/1998/Math/MathML\">");
+        out.push_str(" display=\"block\"");
     }
+    out.push_str(" xmlns=\"http://www.w3.org/1998/Math/MathML\"");
+    if emit_aria_label {
+        out.push_str(" role=\"img\" aria-label=\"");
+        escape_xml_clean(tex.trim(), out);
+        out.push('"');
+    }
+    if let Some((s, e)) = sourcepos {
+        out.push_str(" data-sourcepos=\"");
+        push_u32(out, s);
+        out.push('-');
+        push_u32(out, e);
+        out.push('"');
+    }
+    out.push('>');
     let mut parser = TexParser::new(tex);
     let nodes = parser.parse_seq(false);
-    emit_mathml_seq(&nodes, &mut out);
+    emit_mathml_seq(&nodes, out);
     out.push_str("</math>");
-    out
 }
 
 /// Convert a TeX expression into crisp Unicode text for terminal/TUI rendering.
@@ -31,6 +62,22 @@ pub fn tex_to_unicode(tex: &str) -> String {
     let mut out = String::with_capacity(tex.len());
     emit_unicode_seq(&nodes, &mut out);
     out
+}
+
+#[inline]
+fn push_u32(out: &mut String, mut n: u32) {
+    if n == 0 {
+        out.push('0');
+        return;
+    }
+    let mut buf = [0u8; 10];
+    let mut i = 10;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    out.push_str(core::str::from_utf8(&buf[i..]).unwrap());
 }
 
 #[derive(Clone, Debug)]
@@ -64,8 +111,12 @@ impl<'a> TexParser<'a> {
         }
     }
 
+    /// Skip ASCII whitespace AND ASCII C0/DEL control bytes (prevents invalid XML 1.0 `<mo>\x1b</mo>`).
     fn skip_ws(&mut self) {
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_whitespace() {
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_whitespace()
+                || self.bytes[self.pos].is_ascii_control())
+        {
             self.pos += 1;
         }
     }
@@ -82,15 +133,18 @@ impl<'a> TexParser<'a> {
                 break;
             }
             if let Some(mut atom) = self.parse_atom() {
-                // Attach optional `_` / `^` scripts
                 let mut sub = None;
                 let mut sup = None;
                 loop {
                     self.skip_ws();
-                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'_' && sub.is_none() {
+                    if self.pos < self.bytes.len() && self.bytes[self.pos] == b'_' && sub.is_none()
+                    {
                         self.pos += 1;
                         sub = Some(self.parse_arg());
-                    } else if self.pos < self.bytes.len() && self.bytes[self.pos] == b'^' && sup.is_none() {
+                    } else if self.pos < self.bytes.len()
+                        && self.bytes[self.pos] == b'^'
+                        && sup.is_none()
+                    {
                         self.pos += 1;
                         sup = Some(self.parse_arg());
                     } else {
@@ -184,6 +238,9 @@ impl<'a> TexParser<'a> {
             _ => {
                 let ch = self.src[self.pos..].chars().next()?;
                 self.pos += ch.len_utf8();
+                if ch.is_control() {
+                    return None;
+                }
                 let mut s = String::new();
                 s.push(ch);
                 Some(MathNode::Op(s))
@@ -199,6 +256,9 @@ impl<'a> TexParser<'a> {
         if !self.bytes[self.pos].is_ascii_alphabetic() {
             let ch = self.src[self.pos..].chars().next()?;
             self.pos += ch.len_utf8();
+            if ch.is_control() {
+                return None;
+            }
             let s = match ch {
                 ',' | ';' | ':' | ' ' => " ",
                 '{' => "{",
@@ -264,7 +324,10 @@ impl<'a> TexParser<'a> {
                         Some(MathNode::Ident(String::from(sym)))
                     }
                 } else {
-                    Some(MathNode::Text(alloc::format!("\\{cmd}")))
+                    let mut s = String::with_capacity(cmd.len() + 1);
+                    s.push('\\');
+                    s.push_str(cmd);
+                    Some(MathNode::Text(s))
                 }
             }
         }
@@ -273,7 +336,6 @@ impl<'a> TexParser<'a> {
 
 fn lookup_tex_symbol(cmd: &str) -> Option<(&'static str, bool)> {
     Some(match cmd {
-        // Greek lowercase
         "alpha" => ("α", false),
         "beta" => ("β", false),
         "gamma" => ("γ", false),
@@ -297,7 +359,6 @@ fn lookup_tex_symbol(cmd: &str) -> Option<(&'static str, bool)> {
         "chi" => ("χ", false),
         "psi" => ("ψ", false),
         "omega" => ("ω", false),
-        // Greek uppercase
         "Gamma" => ("Γ", false),
         "Delta" => ("Δ", false),
         "Theta" => ("Θ", false),
@@ -308,7 +369,6 @@ fn lookup_tex_symbol(cmd: &str) -> Option<(&'static str, bool)> {
         "Phi" => ("Φ", false),
         "Psi" => ("Ψ", false),
         "Omega" => ("Ω", false),
-        // Big operators & symbols
         "sum" => ("∑", true),
         "prod" => ("∏", true),
         "int" => ("∫", true),
@@ -366,8 +426,12 @@ fn lookup_tex_symbol(cmd: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-fn escape_xml(s: &str, out: &mut String) {
+fn escape_xml_clean(s: &str, out: &mut String) {
     for ch in s.chars() {
+        // Strip disallowed XML 1.0 C0 control characters (keep tab, LF, CR)
+        if ch.is_control() && !matches!(ch, '\t' | '\n' | '\r') {
+            continue;
+        }
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
@@ -396,22 +460,27 @@ fn emit_mathml_node(node: &MathNode, out: &mut String) {
     match node {
         MathNode::Ident(s) => {
             out.push_str("<mi>");
-            escape_xml(s, out);
+            escape_xml_clean(s, out);
             out.push_str("</mi>");
         }
         MathNode::Number(s) => {
             out.push_str("<mn>");
-            escape_xml(s, out);
+            escape_xml_clean(s, out);
             out.push_str("</mn>");
         }
         MathNode::Op(s) => {
             out.push_str("<mo>");
-            escape_xml(s, out);
+            escape_xml_clean(s, out);
             out.push_str("</mo>");
         }
         MathNode::Text(s) => {
-            out.push_str("<mtext>");
-            escape_xml(s, out);
+            let preserve_ws = s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace);
+            if preserve_ws {
+                out.push_str("<mtext style=\"white-space:pre\">");
+            } else {
+                out.push_str("<mtext>");
+            }
+            escape_xml_clean(s, out);
             out.push_str("</mtext>");
         }
         MathNode::Group(inner) => emit_mathml_seq(inner, out),
@@ -639,8 +708,28 @@ mod tests {
 
         let u = tex_to_unicode(r"\sum_{i=1}^n x_i^2 = \frac{a}{b}");
         assert!(u.contains('∑'), "got: {u}");
-        assert!(u.contains("ᵢ=₁") || u.contains("ᵢ"), "got: {u}");
+        assert!(u.contains("ᵢ"), "got: {u}");
         assert!(u.contains("xᵢ²"), "got: {u}");
         assert!(u.contains("a/b"), "got: {u}");
+    }
+
+    #[test]
+    fn issue7_control_bytes_mtext_whitespace_and_aria_label() {
+        let ctrl = tex_to_mathml("a\x1bb + c", false);
+        assert!(!ctrl.contains('\x1b'), "ESC control byte leaked into MathML: {ctrl:?}");
+        assert!(!ctrl.contains("<mo>\x1b</mo>"));
+        assert!(ctrl.contains("<mi>a</mi><mi>b</mi>"));
+
+        let txt = tex_to_mathml(r"x^2 \text{ for } n", false);
+        assert!(
+            txt.contains("<mtext style=\"white-space:pre\"> for </mtext>"),
+            "edge whitespace not preserved: {txt}"
+        );
+
+        let aria = tex_to_mathml_with_options(r"x^2 < y", false, true);
+        assert!(
+            aria.contains("role=\"img\" aria-label=\"x^2 &lt; y\""),
+            "missing aria-label: {aria}"
+        );
     }
 }

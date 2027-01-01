@@ -6,7 +6,14 @@ import { fileURLToPath } from "node:url";
 
 import { decodeFmd1, OpKind, PatchSlot } from "../packages/wire/src/index.ts";
 import { FastMdDomApplier, VirtualDomApplier } from "../packages/dom/src/index.ts";
-import { encodeSessionFlags, Flags } from "../packages/wasm/src/index.ts";
+import {
+  createHtmlSession,
+  encodeSessionFlags,
+  FastMdWasm,
+  Flags,
+  initSync,
+  renderToHtml,
+} from "../packages/wasm/src/index.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const fastmdBin = path.resolve(__dirname, "../../../target/release/fastmd");
@@ -240,4 +247,61 @@ test("FastMdDomApplier parses streamed TableBody rows inside inert <table><tbody
   );
   assert.equal(appendedRows.length, 1);
   assert.equal(tableEl.attrs.has("data-fmd-provisional"), false);
+});
+
+test("@fastmd/wasm exposes sync API exports and encodes all 20 Flags bits accurately", () => {
+  assert.equal(typeof FastMdWasm.instantiateSync, "function");
+  assert.equal(typeof initSync, "function");
+  assert.equal(typeof renderToHtml, "function");
+  assert.equal(typeof createHtmlSession, "function");
+
+  const allFlags = encodeSessionFlags(
+    {
+      highlight: true,
+      mathml: true,
+      softBreakAsBr: true,
+      headingIds: true,
+      blockExternalImages: true,
+      externalLinkRel: true,
+      emitBlockIds: false,
+      gfmFootnotes: true,
+      mathFences: true,
+      mathmlAriaLabel: true,
+      requireClosedMath: true,
+      sourcePositions: true,
+      cjkFriendly: true,
+      singleTildeStrikethrough: false,
+      windowsPaths: true,
+      autolinkBoundaries: true,
+      leadingWhitespace: true,
+      codeMeta: true,
+      escapeHtml: true,
+      skipHtml: true,
+    },
+    true
+  );
+
+  assert.equal(
+    allFlags,
+    Flags.Highlight |
+      Flags.MathML |
+      Flags.SoftBreakBr |
+      Flags.HeadingIds |
+      Flags.BlockExternalImages |
+      Flags.ExternalLinkRel |
+      Flags.NoBlockIds |
+      Flags.GfmFootnotes |
+      Flags.MathFences |
+      Flags.MathmlAriaLabel |
+      Flags.RequireClosedMath |
+      Flags.SourcePositions |
+      Flags.CjkFriendly |
+      Flags.NoSingleTilde |
+      Flags.WindowsPaths |
+      Flags.AutolinkBoundaries |
+      Flags.LeadingWhitespace |
+      Flags.CodeMeta |
+      Flags.EscapeHtml |
+      Flags.SkipHtml
+  );
 });

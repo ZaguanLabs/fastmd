@@ -95,8 +95,13 @@ export class FastMdDomApplier {
           }
           // Parse <tr> rows inside an inert <table><tbody> so HTML5 never strips bare <tr>!
           const rows = this.parseTableRows(html, op);
+          const tail = this.tails.get(blockId);
           for (const row of rows) {
-            tbody.appendChild(row);
+            if (tail && tail.parentNode === tbody) {
+              tbody.insertBefore(row, tail);
+            } else {
+              tbody.appendChild(row);
+            }
           }
         } else {
           const frag = this.parseFragment(html, op);
@@ -107,6 +112,32 @@ export class FastMdDomApplier {
       case OpKind.ReplaceBlockTail: {
         const el = this.blocks.get(blockId);
         if (!el) return;
+        if (slot === PatchSlot.TableBody) {
+          let tail = this.tails.get(blockId);
+          if (!html) {
+            if (tail) {
+              tail.remove();
+              this.tails.delete(blockId);
+            }
+            return;
+          }
+          let tbody = el.querySelector("tbody");
+          if (!tbody) {
+            tbody = this.container.ownerDocument.createElement("tbody");
+            el.appendChild(tbody);
+          }
+          const rows = this.parseTableRows(html, op);
+          const nextRow = rows[0] as HTMLElement | undefined;
+          if (!nextRow) return;
+          nextRow.setAttribute("data-fmd-tail", "true");
+          if (tail && tail.parentNode === tbody) {
+            tbody.replaceChild(nextRow, tail);
+          } else {
+            tbody.appendChild(nextRow);
+          }
+          this.tails.set(blockId, nextRow);
+          return;
+        }
         const code = el.querySelector("code");
         if (!code) return;
         let tail = this.tails.get(blockId);
@@ -205,7 +236,14 @@ export class VirtualDomApplier {
   private order: number[] = [];
   private blocks = new Map<
     number,
-    { kind: BlockKind; html: string; codeTail: string; tableExtraRows: string; sealed: boolean }
+    {
+      kind: BlockKind;
+      html: string;
+      codeTail: string;
+      tableExtraRows: string;
+      tableTail: string;
+      sealed: boolean;
+    }
   >();
 
   applyWire(frame: Uint8Array): number {
@@ -221,6 +259,7 @@ export class VirtualDomApplier {
               html,
               codeTail: "",
               tableExtraRows: "",
+              tableTail: "",
               sealed: false,
             });
             break;
@@ -242,7 +281,13 @@ export class VirtualDomApplier {
           }
           case OpKind.ReplaceBlockTail: {
             const blk = this.blocks.get(blockId);
-            if (blk) blk.codeTail = html;
+            if (blk) {
+              if (slot === PatchSlot.TableBody) {
+                blk.tableTail = html;
+              } else {
+                blk.codeTail = html;
+              }
+            }
             break;
           }
           case OpKind.RemoveBlock:
@@ -264,19 +309,20 @@ export class VirtualDomApplier {
     for (const id of this.order) {
       const blk = this.blocks.get(id);
       if (!blk) continue;
-      if (blk.kind === BlockKind.Table && blk.tableExtraRows.length > 0) {
+      if (
+        blk.kind === BlockKind.Table &&
+        (blk.tableExtraRows.length > 0 || blk.tableTail.length > 0)
+      ) {
         const tbodyEnd = "</tbody>\n</table>\n";
         const tblEnd = "</table>\n";
+        const extra = blk.tableExtraRows + blk.tableTail;
         if (blk.html.endsWith(tbodyEnd)) {
-          out +=
-            blk.html.slice(0, -tbodyEnd.length) +
-            blk.tableExtraRows +
-            tbodyEnd;
+          out += blk.html.slice(0, -tbodyEnd.length) + extra + tbodyEnd;
         } else if (blk.html.endsWith(tblEnd)) {
           out +=
             blk.html.slice(0, -tblEnd.length) +
             "<tbody>\n" +
-            blk.tableExtraRows +
+            extra +
             tbodyEnd;
         } else {
           out += blk.html;
