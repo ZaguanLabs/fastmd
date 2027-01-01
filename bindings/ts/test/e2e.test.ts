@@ -249,7 +249,7 @@ test("FastMdDomApplier parses streamed TableBody rows inside inert <table><tbody
   assert.equal(tableEl.attrs.has("data-fmd-provisional"), false);
 });
 
-test("@fastmd/wasm exposes sync API exports and encodes all 20 Flags bits accurately", () => {
+test("@fastmd/wasm exposes sync API exports and encodes all 22 Flags bits accurately", () => {
   assert.equal(typeof FastMdWasm.instantiateSync, "function");
   assert.equal(typeof initSync, "function");
   assert.equal(typeof renderToHtml, "function");
@@ -277,6 +277,8 @@ test("@fastmd/wasm exposes sync API exports and encodes all 20 Flags bits accura
       codeMeta: true,
       escapeHtml: true,
       skipHtml: true,
+      texDelims: true,
+      disableGfmTagfilter: true,
     },
     true
   );
@@ -302,6 +304,8 @@ test("@fastmd/wasm exposes sync API exports and encodes all 20 Flags bits accura
       Flags.LeadingWhitespace |
       Flags.CodeMeta |
       Flags.EscapeHtml |
-      Flags.SkipHtml
+      Flags.SkipHtml |
+      Flags.TexDelims |
+      Flags.DisableGfmTagfilter
   );
 });

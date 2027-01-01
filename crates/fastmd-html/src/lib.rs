@@ -1230,7 +1230,7 @@ impl HtmlSession {
                         .bytes()
                         .take_while(|&b| b == b' ')
                         .count()
-                        .min(self.stream.engine.options.leading_whitespace_indent)
+                        .saturating_sub(self.stream.engine.options.leading_whitespace_indent)
                         .min(u16::MAX as usize) as u16;
                     lw_vec.push(p_spaces);
                 }

@@ -45,6 +45,8 @@ export const Flags = {
   CodeMeta: 1 << 17,
   EscapeHtml: 1 << 18,
   SkipHtml: 1 << 19,
+  TexDelims: 1 << 20,
+  DisableGfmTagfilter: 1 << 21,
 } as const;
 
 export interface FastMdWasmExports {
@@ -69,6 +71,7 @@ export interface FastMdWasmExports {
   fmd_wasm_session_finish(sess: number): bigint;
   fmd_wasm_session_free(sess: number): void;
   fmd_wasm_set_static_directives?(ptr: number, len: number): void;
+  fmd_wasm_set_static_leading_whitespace_indent?(indent: number): void;
   fmd_wasm_render_html(
     ptr: number,
     len: number,
@@ -128,7 +131,7 @@ export interface SessionOptions {
   autolinkBoundaries?: boolean;
   /** Wrap leading paragraph-line spaces in `<span data-leading-whitespace="">`. */
   leadingWhitespace?: boolean;
-  /** Maximum leading spaces preserved per paragraph line when `leadingWhitespace` is true (default: 3). */
+  /** Baseline indent columns subtracted per paragraph line when `leadingWhitespace` is true (default: 0). */
   leadingWhitespaceIndent?: number;
   /** Allowlisted remark-style directive names (`:name[label]{attrs}` / `::name[label]{attrs}`). */
   directives?: string[];
@@ -138,6 +141,10 @@ export interface SessionOptions {
   escapeHtml?: boolean;
   /** Drop raw HTML blocks and inline HTML tags completely. */
   skipHtml?: boolean;
+  /** Enable LaTeX `\\(...\\)` and `\\[...\\]` math delimiters independently of `$...$` (Issue #11). */
+  texDelims?: boolean;
+  /** Disable GFM §6.11 disallowed raw HTML tagfilter so downstream sanitizers handle tags uniformly (Issue #11). */
+  disableGfmTagfilter?: boolean;
 }
 
 export function encodeSessionFlags(opts: SessionOptions = {}, isStatic = false): number {
@@ -162,6 +169,8 @@ export function encodeSessionFlags(opts: SessionOptions = {}, isStatic = false):
   if (opts.codeMeta) flags |= Flags.CodeMeta;
   if (opts.escapeHtml) flags |= Flags.EscapeHtml;
   if (opts.skipHtml) flags |= Flags.SkipHtml;
+  if (opts.texDelims) flags |= Flags.TexDelims;
+  if (opts.disableGfmTagfilter) flags |= Flags.DisableGfmTagfilter;
   return flags >>> 0;
 }
 
@@ -173,6 +182,7 @@ export class FastMdWasm {
   private scratchPtr = 0;
   private scratchCap = 0;
   private activeStaticDirectives = "";
+  private activeStaticLwIndent = 0;
 
   private constructor(exports: FastMdWasmExports) {
     this.exports = exports;
@@ -251,6 +261,15 @@ export class FastMdWasm {
         this.exports.fmd_wasm_set_static_directives(0, 0);
       }
       this.activeStaticDirectives = csv;
+    }
+
+    const lwIndent = opts.leadingWhitespaceIndent ?? 0;
+    if (
+      lwIndent !== this.activeStaticLwIndent &&
+      this.exports.fmd_wasm_set_static_leading_whitespace_indent
+    ) {
+      this.exports.fmd_wasm_set_static_leading_whitespace_indent(lwIndent >>> 0);
+      this.activeStaticLwIndent = lwIndent;
     }
 
     const [inPtr, inLen] = this.writeChunk(markdown);

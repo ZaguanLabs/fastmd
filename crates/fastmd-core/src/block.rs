@@ -394,6 +394,11 @@ impl BlockEngine {
 
     #[inline]
     fn alloc_block(&mut self, parent: usize, data: BlockData) -> usize {
+        self.alloc_block_at(parent, data, self.cur_line_start)
+    }
+
+    #[inline]
+    fn alloc_block_at(&mut self, parent: usize, data: BlockData, source_start: u32) -> usize {
         let idx = self.blocks.len();
         let stable_id = if parent == 0 {
             let id = BlockId(self.next_stable_id);
@@ -402,7 +407,6 @@ impl BlockEngine {
         } else {
             self.blocks[parent].stable_id
         };
-        let s_start = self.cur_line_start;
         let s_end = self.cur_line_end;
         self.blocks.push(BlockNode {
             idx,
@@ -412,7 +416,7 @@ impl BlockEngine {
             open: true,
             last_line_blank: false,
             revision: 1,
-            source_start: s_start,
+            source_start,
             source_end: s_end,
             data,
         });
@@ -680,11 +684,13 @@ impl BlockEngine {
 
             let rest = &cur.line[next_pos..];
             let first = rest.as_bytes()[0];
+            let marker_start = self.cur_line_start.saturating_add(next_pos as u32);
             let max_depth_hit = self.open_stack.len() >= self.options.limits.max_nesting_depth as usize;
 
             // --- Indented code block (only if NOT interrupting a paragraph/table) ---
+            // Issue #10: `leading_whitespace_indent` is a baseline indent offset (`4 + baseline`).
             let code_indent_threshold = if self.options.leading_whitespace {
-                self.options.leading_whitespace_indent.max(3) + 1
+                4usize.saturating_add(self.options.leading_whitespace_indent)
             } else {
                 4
             };
@@ -696,11 +702,13 @@ impl BlockEngine {
                         container_idx = *self.open_stack.last().unwrap();
                     }
                     cur.advance_cols(4);
-                    let blk = self.alloc_block(
+                    let code_start = self.cur_line_start.saturating_add(cur.pos as u32);
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::IndentedCode {
                             content: String::new(),
                         },
+                        code_start,
                     );
                     self.open_stack.push(blk);
                     container_idx = blk;
@@ -708,7 +716,7 @@ impl BlockEngine {
                 break;
             }
             if indent >= 4 {
-                // Allowed leading whitespace paragraph indent (when `leading_whitespace_indent > 3`)
+                // Allowed leading whitespace paragraph indent (when `leading_whitespace_indent > 0`)
                 break;
             }
 
@@ -730,14 +738,18 @@ impl BlockEngine {
                 if self.options.extensions.contains(Extensions::GITHUB_ALERTS) {
                     let after = cur.rest_str_after_non_space();
                     if let Some(alert_kind) = parse_github_alert_marker(after) {
-                        let blk = self.alloc_block(container_idx, BlockData::Alert { kind: alert_kind });
+                        let blk = self.alloc_block_at(
+                            container_idx,
+                            BlockData::Alert { kind: alert_kind },
+                            marker_start,
+                        );
                         self.open_stack.push(blk);
                         // Consume the `[!KIND]` marker line completely
                         return;
                     }
                 }
 
-                let blk = self.alloc_block(container_idx, BlockData::BlockQuote);
+                let blk = self.alloc_block_at(container_idx, BlockData::BlockQuote, marker_start);
                 self.open_stack.push(blk);
                 container_idx = blk;
                 continue;
@@ -753,7 +765,7 @@ impl BlockEngine {
                     let content_source_start = self
                         .cur_line_start
                         .saturating_add((next_pos + content_off_in_rest) as u32);
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::Heading {
                             level,
@@ -761,6 +773,7 @@ impl BlockEngine {
                             is_setext: false,
                             content_source_start,
                         },
+                        marker_start,
                     );
                     self.blocks[blk].open = false;
                     if self.blocks[blk].parent == 0 {
@@ -782,7 +795,7 @@ impl BlockEngine {
                         self.options.extensions.contains(Extensions::FENCE_METADATA),
                         &self.options.diagram_langs,
                     );
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::FencedCode {
                             fence_char: fchar,
@@ -798,6 +811,7 @@ impl BlockEngine {
                             line_spans: Vec::new(),
                             closed: false,
                         },
+                        marker_start,
                     );
                     self.open_stack.push(blk);
                     return;
@@ -827,7 +841,7 @@ impl BlockEngine {
                     } else {
                         String::new()
                     };
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::MathBlock {
                             delim,
@@ -836,6 +850,7 @@ impl BlockEngine {
                             opening_body_len,
                             closed: single_line_closed,
                         },
+                        marker_start,
                     );
                     if single_line_closed {
                         self.blocks[blk].open = false;
@@ -858,9 +873,10 @@ impl BlockEngine {
                         self.close_unmatched(non_list_interrupt_depth);
                         container_idx = *self.open_stack.last().unwrap();
                     }
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::Directive { name, label, attrs },
+                        marker_start,
                     );
                     self.blocks[blk].open = false;
                     if self.blocks[blk].parent == 0 {
@@ -883,7 +899,7 @@ impl BlockEngine {
                         self.close_unmatched(non_list_interrupt_depth);
                         container_idx = *self.open_stack.last().unwrap();
                     }
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::SemanticBlock {
                             tag_name,
@@ -892,6 +908,7 @@ impl BlockEngine {
                             content: String::from(inline_body),
                             closed: self_closed,
                         },
+                        marker_start,
                     );
                     if self_closed {
                         self.blocks[blk].open = false;
@@ -914,12 +931,13 @@ impl BlockEngine {
                         closed_unmatched = true;
                         container_idx = *self.open_stack.last().unwrap();
                     }
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::HtmlBlock {
                             html_type,
                             content: String::new(),
                         },
+                        marker_start,
                     );
                     self.open_stack.push(blk);
                     container_idx = blk;
@@ -998,7 +1016,7 @@ impl BlockEngine {
                     self.close_unmatched(non_list_interrupt_depth);
                     container_idx = *self.open_stack.last().unwrap();
                 }
-                let blk = self.alloc_block(container_idx, BlockData::ThematicBreak);
+                let blk = self.alloc_block_at(container_idx, BlockData::ThematicBreak, marker_start);
                 self.blocks[blk].open = false;
                 if self.blocks[blk].parent == 0 {
                     self.push_delta(BlockDelta::Sealed(blk));
@@ -1024,9 +1042,10 @@ impl BlockEngine {
                         cur.advance_cols(1);
                     }
                     let norm_label = normalize_label(&label);
-                    let blk = self.alloc_block(
+                    let blk = self.alloc_block_at(
                         container_idx,
                         BlockData::FootnoteDef { label },
+                        marker_start,
                     );
                     let invalidated = self.refs.resolve_footnote(&norm_label);
                     for bid in invalidated {
@@ -1083,7 +1102,14 @@ impl BlockEngine {
                             self.close_unmatched(new_depth);
                             container_idx = *self.open_stack.last().unwrap();
                         }
-                        let list_blk = self.alloc_block(
+                        // Issue #13: Top-level List keeps `cur_line_start` (preserves open_block_start());
+                        // nested Lists start at their own marker offset.
+                        let list_start = if container_idx == 0 {
+                            self.cur_line_start
+                        } else {
+                            marker_start
+                        };
+                        let list_blk = self.alloc_block_at(
                             container_idx,
                             BlockData::List {
                                 kind: lm.kind,
@@ -1092,12 +1118,13 @@ impl BlockEngine {
                                 tight: true,
                                 marker_offset,
                             },
+                            list_start,
                         );
                         self.open_stack.push(list_blk);
                         container_idx = list_blk;
                     }
 
-                    let item_blk = self.alloc_block(
+                    let item_blk = self.alloc_block_at(
                         container_idx,
                         BlockData::ListItem {
                             marker_offset,
@@ -1106,6 +1133,7 @@ impl BlockEngine {
                             task_checked: None,
                             task_extra_ws: String::new(),
                         },
+                        marker_start,
                     );
                     self.open_stack.push(item_blk);
                     container_idx = item_blk;
@@ -1222,7 +1250,7 @@ impl BlockEngine {
             cur.advance_to_non_space();
             let doc_off = self.cur_line_start.saturating_add(cur.pos as u32);
             let record_lw = self.options.leading_whitespace;
-            let lw_cap = self.options.leading_whitespace_indent;
+            let lw_base = self.options.leading_whitespace_indent;
             let record_sp = self.options.source_positions;
             if let BlockData::Paragraph {
                 content,
@@ -1236,7 +1264,8 @@ impl BlockEngine {
                 let content_off = content.len() as u32;
                 cur.push_rest_to(content);
                 if record_lw {
-                    line_leading_spaces.push(lead_indent.min(lw_cap).min(u16::MAX as usize) as u16);
+                    line_leading_spaces
+                        .push(lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16);
                 }
                 if record_sp {
                     line_source_offsets.push((content_off, doc_off));
@@ -1267,7 +1296,7 @@ impl BlockEngine {
         }
 
         let record_lw = self.options.leading_whitespace;
-        let lw_cap = self.options.leading_whitespace_indent;
+        let lw_base = self.options.leading_whitespace_indent;
         let record_sp = self.options.source_positions;
         let cur_exts = self.options.extensions;
         let cur_line_start = self.cur_line_start;
@@ -1289,7 +1318,8 @@ impl BlockEngine {
                 let content_off = content.len() as u32;
                 cur.push_rest_to(content);
                 if record_lw {
-                    line_leading_spaces.push(lead_indent.min(lw_cap).min(u16::MAX as usize) as u16);
+                    line_leading_spaces
+                        .push(lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16);
                 }
                 if record_sp {
                     line_source_offsets.push((content_off, doc_off));
@@ -1428,11 +1458,16 @@ impl BlockEngine {
                     }
                 }
 
+                let para_start = if container_idx == 0 {
+                    cur_line_start
+                } else {
+                    cur_line_start.saturating_add(cur.pos as u32)
+                };
                 let line_leading_spaces = if record_lw {
                     let count = if is_task_para {
                         0
                     } else {
-                        lead_indent.min(lw_cap).min(u16::MAX as usize) as u16
+                        lead_indent.saturating_sub(lw_base).min(u16::MAX as usize) as u16
                     };
                     vec![count]
                 } else {
@@ -1444,13 +1479,14 @@ impl BlockEngine {
                     Vec::new()
                 };
 
-                let blk = self.alloc_block(
+                let blk = self.alloc_block_at(
                     container_idx,
                     BlockData::Paragraph {
                         content: para_text,
                         line_leading_spaces,
                         line_source_offsets,
                     },
+                    para_start,
                 );
                 self.open_stack.push(blk);
             }
@@ -2389,6 +2425,7 @@ enum TableDollarResult {
 
 fn find_table_single_dollar(bytes: &[u8], start: usize) -> TableDollarResult {
     let mut i = start;
+    let mut bracket_depth: usize = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\\' if i + 1 < bytes.len() => i += 2,
@@ -2403,21 +2440,35 @@ fn find_table_single_dollar(bytes: &[u8], start: usize) -> TableDollarResult {
                     i = close_end;
                 }
             }
-            b']' if i + 1 < bytes.len() && bytes[i + 1] == b'(' => {
-                if let Some(dest_end) = scan_table_link_dest(bytes, i + 1) {
-                    i = dest_end;
-                } else {
-                    i += 1;
+            b'[' => {
+                bracket_depth += 1;
+                i += 1;
+            }
+            b']' => {
+                if i + 1 < bytes.len() && bytes[i + 1] == b'(' {
+                    if let Some(dest_end) = scan_table_link_dest(bytes, i + 1) {
+                        if bracket_depth == 0 {
+                            return TableDollarResult::Aborted;
+                        }
+                        bracket_depth -= 1;
+                        i = dest_end;
+                        continue;
+                    }
                 }
+                bracket_depth = bracket_depth.saturating_sub(1);
+                i += 1;
             }
             b'$' => {
                 let prev = bytes[i - 1];
                 let next = bytes.get(i + 1).copied();
                 let next_is_digit = next.is_some_and(|b| b.is_ascii_digit());
                 let prev_is_ws = matches!(prev, b' ' | b'\t');
-                let env_var_boundary = matches!(prev, b'/' | b',' | b'-' | b'[' | b'(')
-                    && next.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-                if !prev_is_ws && !next_is_digit && !env_var_boundary {
+                let env_var_boundary =
+                    matches!(prev, b'/' | b',' | b'-' | b'[' | b'(' | b'.' | b'{' | b':' | b'=')
+                        && next.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+                let link_math_opener =
+                    prev == b'[' && i >= 2 && bytes[i - 2].is_ascii_whitespace();
+                if !prev_is_ws && !next_is_digit && !env_var_boundary && !link_math_opener {
                     return TableDollarResult::Closed(i + 1);
                 }
                 // Encountered an invalid unescaped `$` (currency, env var, or spaced `$`): abort!

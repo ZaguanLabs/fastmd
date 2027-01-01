@@ -31,6 +31,8 @@ pub const FMD_FLAG_LEADING_WHITESPACE: u32 = 1 << 16;
 pub const FMD_FLAG_CODE_META: u32 = 1 << 17;
 pub const FMD_FLAG_ESCAPE_HTML: u32 = 1 << 18;
 pub const FMD_FLAG_SKIP_HTML: u32 = 1 << 19;
+pub const FMD_FLAG_TEX_DELIMS: u32 = 1 << 20;
+pub const FMD_FLAG_DISABLE_GFM_TAGFILTER: u32 = 1 << 21;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -68,6 +70,18 @@ fn build_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOp
     };
     if (flags & FMD_FLAG_BLOCK_EXTERNAL_IMAGES) != 0 {
         opts.image_policy = ImagePolicy::BlockExternal;
+    }
+    if (flags & FMD_FLAG_MATHML) != 0 {
+        opts.extensions |= Extensions::MATH_DOLLAR;
+    }
+    if (flags & FMD_FLAG_GFM_FOOTNOTES) != 0 {
+        opts.extensions |= Extensions::FOOTNOTES;
+    }
+    if (flags & FMD_FLAG_TEX_DELIMS) != 0 {
+        opts.extensions |= Extensions::MATH_LATEX_DELIMS;
+    }
+    if (flags & FMD_FLAG_DISABLE_GFM_TAGFILTER) != 0 {
+        opts.extensions.remove(Extensions::DISALLOWED_RAW_HTML);
     }
     opts.require_closed_math = (flags & FMD_FLAG_REQUIRE_CLOSED_MATH) != 0;
     opts.source_positions = (flags & FMD_FLAG_SOURCE_POSITIONS) != 0;
@@ -214,6 +228,22 @@ pub unsafe extern "C" fn fmd_html_session_set_directives(
         .filter(|d| !d.is_empty())
         .map(String::from)
         .collect();
+}
+
+/// Configure baseline `leading_whitespace_indent` on an open session (Issue #10/#11).
+///
+/// # Safety
+/// `sess` must be a valid non-null pointer returned by `fmd_html_session_new*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn fmd_html_session_set_leading_whitespace_indent(
+    sess: *mut FmdHtmlSession,
+    indent: u32,
+) {
+    if sess.is_null() {
+        return;
+    }
+    let s = unsafe { &mut *sess };
+    s.session.stream.engine.options.leading_whitespace_indent = indent as usize;
 }
 
 /// Free a session created by `fmd_html_session_new*`.

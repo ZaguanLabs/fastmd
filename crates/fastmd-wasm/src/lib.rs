@@ -4,10 +4,10 @@
 //! pointing directly into WASM linear memory containing zero-copy `FMD1` binary patches.
 
 use std::alloc::{Layout, alloc, dealloc};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::slice;
 
-use fastmd_core::{ImagePolicy, Options, Preset, SecurityProfile};
+use fastmd_core::{Extensions, ImagePolicy, Options, Preset, SecurityProfile};
 use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html_into};
 use fastmd_wire::encode_html_batch;
 
@@ -32,12 +32,16 @@ pub const FMD_FLAG_LEADING_WHITESPACE: u32 = 1 << 16;
 pub const FMD_FLAG_CODE_META: u32 = 1 << 17;
 pub const FMD_FLAG_ESCAPE_HTML: u32 = 1 << 18;
 pub const FMD_FLAG_SKIP_HTML: u32 = 1 << 19;
+pub const FMD_FLAG_TEX_DELIMS: u32 = 1 << 20;
+pub const FMD_FLAG_DISABLE_GFM_TAGFILTER: u32 = 1 << 21;
 
 thread_local! {
     /// Reusable static HTML output buffer for `fmd_wasm_render_html_reuse` (Issue #6.2).
     static STATIC_HTML_BUF: RefCell<String> = RefCell::new(String::with_capacity(4096));
     /// Optional static directive allowlist configured via `fmd_wasm_set_static_directives`.
     static STATIC_DIRECTIVES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Optional static baseline indent offset configured via `fmd_wasm_set_static_leading_whitespace_indent`.
+    static STATIC_LEADING_WHITESPACE_INDENT: Cell<usize> = const { Cell::new(0) };
 }
 
 #[inline]
@@ -59,6 +63,19 @@ fn make_options(preset: u8, security: u8, flags: u32) -> (Options, HtmlRenderOpt
     };
     if (flags & FMD_FLAG_BLOCK_EXTERNAL_IMAGES) != 0 {
         opts.image_policy = ImagePolicy::BlockExternal;
+    }
+    // Issue #11: Enable parser extensions when opt-in render flags are requested (e.g. on Preset::Gfm).
+    if (flags & FMD_FLAG_MATHML) != 0 {
+        opts.extensions |= Extensions::MATH_DOLLAR;
+    }
+    if (flags & FMD_FLAG_GFM_FOOTNOTES) != 0 {
+        opts.extensions |= Extensions::FOOTNOTES;
+    }
+    if (flags & FMD_FLAG_TEX_DELIMS) != 0 {
+        opts.extensions |= Extensions::MATH_LATEX_DELIMS;
+    }
+    if (flags & FMD_FLAG_DISABLE_GFM_TAGFILTER) != 0 {
+        opts.extensions.remove(Extensions::DISALLOWED_RAW_HTML);
     }
     opts.require_closed_math = (flags & FMD_FLAG_REQUIRE_CLOSED_MATH) != 0;
     opts.source_positions = (flags & FMD_FLAG_SOURCE_POSITIONS) != 0;
@@ -286,6 +303,12 @@ pub unsafe extern "C" fn fmd_wasm_set_static_directives(ptr: *const u8, len: usi
     });
 }
 
+/// Configure baseline `leading_whitespace_indent` for static `fmd_wasm_render_html_*` calls (Issue #11).
+#[unsafe(no_mangle)]
+pub extern "C" fn fmd_wasm_set_static_leading_whitespace_indent(indent: u32) {
+    STATIC_LEADING_WHITESPACE_INDENT.with(|c| c.set(indent as usize));
+}
+
 /// One-shot static Markdown -> HTML render (ABI v1 compatible).
 ///
 /// # Safety
@@ -334,6 +357,9 @@ pub unsafe extern "C" fn fmd_wasm_render_html_ex(
             opts.directives = dir.clone();
         }
     });
+    STATIC_LEADING_WHITESPACE_INDENT.with(|c| {
+        opts.leading_whitespace_indent = c.get();
+    });
     // Static renders omit data-fmd-id unless explicitly requested
     html_opts.emit_block_ids = false;
 
@@ -380,6 +406,9 @@ pub unsafe extern "C" fn fmd_wasm_render_html_reuse(
         if !dir.is_empty() {
             opts.directives = dir.clone();
         }
+    });
+    STATIC_LEADING_WHITESPACE_INDENT.with(|c| {
+        opts.leading_whitespace_indent = c.get();
     });
     html_opts.emit_block_ids = false;
 
@@ -430,5 +459,83 @@ mod tests {
         let p2 = unsafe { fmd_wasm_render_html_reuse(doc.as_ptr(), doc.len(), 2, 0, FMD_FLAG_NO_BLOCK_IDS) };
         let len2 = (p2 >> 32) as usize;
         assert_eq!(len1, len2);
+    }
+
+    #[test]
+    fn issue11_gfm_preset_enables_math_footnotes_tex_delims_tagfilter_and_static_lw_indent() {
+        let render_reuse = |md: &str, preset: u8, security: u8, flags: u32| -> String {
+            let packed = unsafe {
+                fmd_wasm_render_html_reuse(md.as_ptr(), md.len(), preset, security, flags)
+            };
+            let len = (packed >> 32) as usize;
+            assert!(len > 0);
+            // Note: `pack_ptr_len` packs 32-bit WASM linear-memory addresses, so on 64-bit host tests
+            // we read the exact rendered bytes from `STATIC_HTML_BUF` and assert length parity.
+            let out = STATIC_HTML_BUF.with(|b| b.borrow().clone());
+            assert_eq!(out.len(), len);
+            out
+        };
+
+        // 1. Preset::Gfm (1) + FMD_FLAG_MATHML parses `$...$` math while keeping `\[foo\]` escaped
+        let math_html = render_reuse(
+            "$x^2$ and \\[foo\\]\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_MATHML,
+        );
+        assert!(math_html.contains("<math "), "expected MathML on Preset::Gfm: {math_html}");
+        assert!(
+            math_html.contains("[foo]"),
+            "expected escaped \\[foo\\] without FMD_FLAG_TEX_DELIMS: {math_html}"
+        );
+
+        // 2. Adding FMD_FLAG_TEX_DELIMS enables `\[...\]` / `\(...\)` independently
+        let tex_html = render_reuse(
+            "\\(y+1\\)\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_MATHML | FMD_FLAG_TEX_DELIMS,
+        );
+        assert!(tex_html.contains("<math "), "expected MathML with FMD_FLAG_TEX_DELIMS: {tex_html}");
+
+        // 3. Preset::Gfm (1) + FMD_FLAG_GFM_FOOTNOTES parses & collects footnotes
+        let fn_html = render_reuse(
+            "See [^a].\n\n[^a]: Footnote body.\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_GFM_FOOTNOTES,
+        );
+        assert!(
+            fn_html.contains("<section data-footnotes=\"\" class=\"footnotes\">"),
+            "expected footnotes section on Preset::Gfm: {fn_html}"
+        );
+
+        // 4. FMD_FLAG_DISABLE_GFM_TAGFILTER leaves `<style>` unescaped under UnsafeRaw
+        let filtered = render_reuse("<style>a{}</style>\n", 1, 2, FMD_FLAG_NO_BLOCK_IDS);
+        assert!(filtered.contains("&lt;style>"), "default GFM should tagfilter: {filtered}");
+        let unfiltered = render_reuse(
+            "<style>a{}</style>\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_DISABLE_GFM_TAGFILTER,
+        );
+        assert!(
+            unfiltered.contains("<style>a{}</style>"),
+            "FMD_FLAG_DISABLE_GFM_TAGFILTER should preserve raw tag: {unfiltered}"
+        );
+
+        // 5. Static `fmd_wasm_set_static_leading_whitespace_indent` baseline subtraction
+        fmd_wasm_set_static_leading_whitespace_indent(1);
+        let lw_html = render_reuse(
+            "wide\n   continued\n",
+            1,
+            2,
+            FMD_FLAG_NO_BLOCK_IDS | FMD_FLAG_LEADING_WHITESPACE,
+        );
+        fmd_wasm_set_static_leading_whitespace_indent(0);
+        assert_eq!(
+            lw_html,
+            "<p>wide\n<span data-leading-whitespace=\"\">  </span>continued</p>\n"
+        );
     }
 }

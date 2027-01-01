@@ -455,7 +455,7 @@ UNC ![d](<\\\\HOST\\Share\\d.png>) and [C:\\work\\[id&#93;\\page.tsx](notes%5C10
             "UNC destination lost leading backslash: {html}"
         );
         assert!(
-            html.contains("<a href=\"notes%5C100%.md\">C:\\work[id]\\page.tsx</a>"),
+            html.contains("<a href=\"notes%5C100%.md\">C:\\work\\[id]\\page.tsx</a>"),
             "escaped bracket Windows link or bare % failed: {html}"
         );
     }
@@ -473,11 +473,11 @@ UNC ![d](<\\\\HOST\\Share\\d.png>) and [C:\\work\\[id&#93;\\page.tsx](notes%5C10
         assert!(html.contains("<em><a href=\"https://x.dev/bar\">https://x.dev/bar</a></em>"), "{html}");
     }
 
-    // 6. leading_whitespace + leading_whitespace_indent
+    // 6. leading_whitespace + leading_whitespace_indent (default 0 baseline)
     {
         let mut opts = Options::from_preset(Preset::Ai);
         opts.leading_whitespace = true;
-        opts.leading_whitespace_indent = 3;
+        assert_eq!(opts.leading_whitespace_indent, 0);
         let html = render_to_html("  hello\n   world\n", &opts);
         assert_eq!(
             html,
@@ -544,4 +544,135 @@ UNC ![d](<\\\\HOST\\Share\\d.png>) and [C:\\work\\[id&#93;\\page.tsx](notes%5C10
             "<ul>\n<li><input checked=\"\" disabled=\"\" type=\"checkbox\">   spaced</li>\n<li><input disabled=\"\" type=\"checkbox\"> normal</li>\n</ul>\n"
         );
     }
+}
+
+// ============================================================================
+// Issue #10: leading_whitespace_indent subtracts baseline indent instead of capping
+// ============================================================================
+
+#[test]
+fn issue10_leading_whitespace_baseline_subtraction() {
+    // 1. Continuation lines with >= 4 spaces are preserved in full when baseline is 0
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.leading_whitespace = true;
+    assert_eq!(opts.leading_whitespace_indent, 0);
+    let html1 = render_to_html("hello\n      world\n", &opts);
+    assert_eq!(
+        html1,
+        "<p>hello\n<span data-leading-whitespace=\"\">      </span>world</p>\n"
+    );
+
+    // 2. Non-zero baseline subtracts from each line's indent (e.g. 3 - 1 = 2 spaces)
+    opts.leading_whitespace_indent = 1;
+    let html2 = render_to_html("wide\n   continued\n", &opts);
+    assert_eq!(
+        html2,
+        "<p>wide\n<span data-leading-whitespace=\"\">  </span>continued</p>\n"
+    );
+
+    // 3. New paragraph line at indent 4 with baseline 1 does not turn into IndentedCode (threshold = 5)
+    let html3 = render_to_html("    four_spaces\n", &opts);
+    assert_eq!(
+        html3,
+        "<p><span data-leading-whitespace=\"\">   </span>four_spaces</p>\n"
+    );
+    let html4 = render_to_html("     five_spaces\n", &opts);
+    assert!(
+        html4.starts_with("<pre><code>"),
+        "indent >= 4 + baseline should open IndentedCode: {html4}"
+    );
+}
+
+// ============================================================================
+// Issue #12: Inline math dollar scanner route params (.$id) & enclosing links
+// ============================================================================
+
+#[test]
+fn issue12_inline_math_dot_route_params_and_enclosing_links() {
+    let opts = Options::from_preset(Preset::Ai);
+
+    // 1. Price followed by dot-prefixed route parameter (`$id`)
+    let md1 = "Pay $5 for [\\_app.$id.tsx](/repo/_app.%24id.tsx).\n";
+    let html1 = render_to_html(md1, &opts);
+    assert_eq!(
+        html1,
+        "<p>Pay $5 for <a href=\"/repo/_app.%24id.tsx\">_app.$id.tsx</a>.</p>\n"
+    );
+
+    // 2. Route parameter inside link label followed by linked math formula and $[a,b](x)$
+    let md2 = "Pay $5 for [$org-$repo.ts](/r/$org-$repo.ts), then see [$[0,1)$](/r/$id.ts) and $[a,b](x)$.\n";
+    let html2 = render_to_html(md2, &opts);
+    assert_eq!(
+        html2,
+        "<p>Pay $5 for <a href=\"/r/$org-$repo.ts\">$org-$repo.ts</a>, then see <a href=\"/r/$id.ts\"><span class=\"fastmd-math\" data-math-style=\"inline\">[0,1)</span></a> and <span class=\"fastmd-math\" data-math-style=\"inline\">[a,b](x)</span>.</p>\n"
+    );
+
+    // 3. Price followed directly by `[$[0,1)$](url)`
+    let md3 = "Pay $5, then see [$[0,1)$](https://example.com).\n";
+    let html3 = render_to_html(md3, &opts);
+    assert_eq!(
+        html3,
+        "<p>Pay $5, then see <a href=\"https://example.com\"><span class=\"fastmd-math\" data-math-style=\"inline\">[0,1)</span></a>.</p>\n"
+    );
+}
+
+// ============================================================================
+// Issue #13: Nested/indented blocks record source_start at their own marker offset
+// ============================================================================
+
+#[test]
+fn issue13_nested_block_source_positions() {
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.source_positions = true;
+    opts.directives = vec!["artifact-template".into()];
+    let mut h_opts = HtmlRenderOptions::default();
+    h_opts.source_positions = true;
+
+    // 1. Fenced code block inside blockquote
+    let md1 = "> ```bash\n> echo quote\n> ```\n";
+    let html1 = render_to_html_with_options(md1, &opts, &h_opts);
+    let fence_start = md1.find("```bash").unwrap();
+    let fence_end = md1.rfind("```").unwrap() + 3;
+    assert_eq!(fence_start, 2);
+    assert!(
+        html1.contains(&format!("<pre data-sourcepos=\"{fence_start}-{fence_end}\">")),
+        "expected nested fence sourcepos {fence_start}-{fence_end}, got: {html1}"
+    );
+
+    // 2. Task list item inside blockquote
+    let md2 = "> - [ ] two\n";
+    let html2 = render_to_html_with_options(md2, &opts, &h_opts);
+    assert!(
+        html2.contains("<li data-sourcepos=\"2-11\">"),
+        "expected nested task item sourcepos 2-11, got: {html2}"
+    );
+
+    // 3. Leaf directive inside list item
+    let md3 = "- ::artifact-template{}\n";
+    let html3 = render_to_html_with_options(md3, &opts, &h_opts);
+    assert!(
+        html3.contains("<div data-directive=\"artifact-template\" data-attributes=\"{}\" data-sourcepos=\"2-23\">"),
+        "expected nested directive sourcepos 2-23, got: {html3}"
+    );
+
+    // 4. Top-level indented paragraph keeps open_block_start() at column 0
+    let mut sess = HtmlSession::with_html_options(opts.clone(), h_opts.clone());
+    let _ = sess.push_str("# Hi\n\n  indented para");
+    assert_eq!(sess.open_block_start(), Some(6));
+}
+
+// ============================================================================
+// Issue #14: windows_paths preserves literal `\` before `[` in `[C:\work\[id&#93;\page.tsx](url)`
+// ============================================================================
+
+#[test]
+fn issue14_windows_paths_preserves_backslash_before_open_bracket() {
+    let mut opts = Options::from_preset(Preset::Ai);
+    opts.windows_paths = true;
+    let md = "[C:\\work\\[id&#93;\\page.tsx](https://example.com)\n";
+    let html = render_to_html(md, &opts);
+    assert_eq!(
+        html,
+        "<p><a href=\"https://example.com\">C:\\work\\[id]\\page.tsx</a></p>\n"
+    );
 }

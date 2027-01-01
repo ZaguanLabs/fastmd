@@ -667,16 +667,20 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             return;
         }
 
-        // Issue #9.4: Preserve literal backslashes inside Windows drive/UNC paths in prose,
-        // while still letting `\[` / `\]` consume `[` / `]` as escaped characters so
-        // `[C:\work\[id&#93;\page.tsx](url)` stays a valid link!
-        if self.ctx.options.windows_paths
-            && next != b'['
-            && next != b']'
-            && is_backslash_in_windows_path(self.bytes, bs_pos)
-        {
-            self.push_borrowed_text("\\");
-            return;
+        // Issue #9.4 & #14: Preserve literal backslashes inside Windows drive/UNC paths in prose.
+        // For `\[`, consume `[` as literal text so it does not push an unmatched bracket opener,
+        // while emitting both `\` and `[` so `[C:\work\[id&#93;\page.tsx](url)` stays a valid link
+        // AND preserves the literal path separator before `[id]`.
+        if self.ctx.options.windows_paths && is_backslash_in_windows_path(self.bytes, bs_pos) {
+            if next == b'[' {
+                self.pos += 1;
+                self.push_borrowed_text(&self.src[bs_pos..self.pos]);
+                return;
+            }
+            if next != b']' {
+                self.push_borrowed_text("\\");
+                return;
+            }
         }
 
         if self.ctx.options.extensions.contains(Extensions::MATH_LATEX_DELIMS) {
@@ -1202,11 +1206,13 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
             return;
         }
 
-        // Issue #2: Skip code spans & balanced Markdown link destinations, abort immediately
-        // on invalid unescaped `$` (currency / env vars / spaced `$`), and cache EOF for O(N).
+        // Issue #2 & #12: Skip code spans & balanced Markdown link destinations, abort immediately
+        // when crossing out of an enclosing link label (`bracket_depth == 0` at `](...)`) or hitting
+        // invalid unescaped `$` (currency / env vars / route params / spaced `$`), and cache EOF for O(N).
         if !self.no_more_single_dollar {
             let win_paths = self.ctx.options.windows_paths;
             let mut scan = content_start;
+            let mut bracket_depth: usize = 0;
             let mut aborted = false;
             while scan < self.bytes.len() {
                 match self.bytes[scan] {
@@ -1230,23 +1236,42 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                             }
                         }
                     }
-                    b']' if scan + 1 < self.bytes.len() && self.bytes[scan + 1] == b'(' => {
-                        if let Some((_, _, end_pos)) =
-                            parse_inline_link_tail(self.src, scan + 1, win_paths)
-                        {
-                            scan = end_pos;
-                        } else {
-                            scan += 1;
+                    b'[' => {
+                        bracket_depth += 1;
+                        scan += 1;
+                    }
+                    b']' => {
+                        if scan + 1 < self.bytes.len() && self.bytes[scan + 1] == b'(' {
+                            if let Some((_, _, end_pos)) =
+                                parse_inline_link_tail(self.src, scan + 1, win_paths)
+                            {
+                                if bracket_depth == 0 {
+                                    // `](...)` closes an enclosing link opened BEFORE `$` -> abort!
+                                    aborted = true;
+                                    break;
+                                }
+                                bracket_depth -= 1;
+                                scan = end_pos;
+                                continue;
+                            }
                         }
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        scan += 1;
                     }
                     b'$' => {
                         let prev_b = self.bytes[scan - 1];
                         let next_b = self.bytes.get(scan + 1).copied();
                         let prev_is_ws = matches!(prev_b, b' ' | b'\t' | b'\n');
                         let next_is_digit = next_b.is_some_and(|b| b.is_ascii_digit());
-                        let env_var_boundary = matches!(prev_b, b'/' | b',' | b'-' | b'[' | b'(')
-                            && next_b.is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
-                        if !prev_is_ws && !next_is_digit && !env_var_boundary {
+                        let env_var_boundary = matches!(
+                            prev_b,
+                            b'/' | b',' | b'-' | b'[' | b'(' | b'.' | b'{' | b':' | b'='
+                        ) && next_b
+                            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+                        let link_math_opener = prev_b == b'['
+                            && scan >= 2
+                            && self.bytes[scan - 2].is_ascii_whitespace();
+                        if !prev_is_ws && !next_is_digit && !env_var_boundary && !link_math_opener {
                             let tex = &self.src[content_start..scan];
                             let close_end = scan + 1;
                             let span = self.make_span(start, close_end);
@@ -1258,7 +1283,7 @@ impl<'a, 'b, 'c> InlineParser<'a, 'b, 'c> {
                             });
                             return;
                         }
-                        // Unescaped `$` failed closing validation (e.g. `$HOME,$PATH`, `$5 ... $10`):
+                        // Unescaped `$` failed closing validation (e.g. `$HOME,$PATH`, `$5 ... $id`):
                         // abort immediately so prose / env vars / currency never pair across tokens.
                         aborted = true;
                         break;

@@ -48,6 +48,8 @@ extern "C" {
 #define FMD_FLAG_CODE_META             (1u << 17)
 #define FMD_FLAG_ESCAPE_HTML           (1u << 18)
 #define FMD_FLAG_SKIP_HTML             (1u << 19)
+#define FMD_FLAG_TEX_DELIMS            (1u << 20)
+#define FMD_FLAG_DISABLE_GFM_TAGFILTER (1u << 21)
 
 /* FMD1 Wire Op Kinds */
 #define FMD_OP_APPEND_BLOCK         0u
@@ -122,6 +124,9 @@ uint32_t fmd_html_session_open_block_start(FmdHtmlSession *sess);
 
 /* Configure comma-separated allowlisted directive names on an open session. */
 void fmd_html_session_set_directives(FmdHtmlSession *sess, const uint8_t *ptr, size_t len);
+
+/* Configure baseline leading_whitespace_indent on an open session. */
+void fmd_html_session_set_leading_whitespace_indent(FmdHtmlSession *sess, uint32_t indent);
 
 /* Free a session created by fmd_html_session_new*. */
 void fmd_html_session_free(FmdHtmlSession *sess);

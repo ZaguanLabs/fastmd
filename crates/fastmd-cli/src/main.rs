@@ -4,7 +4,7 @@
 //!   fastmd render [--html | --ansi] [--preset ai|gfm|cm] [--width 90] [--highlight] [--mathml]
 //!   fastmd bench
 
-use fastmd_core::{ImagePolicy, Options, Preset};
+use fastmd_core::{Extensions, ImagePolicy, Options, Preset};
 use fastmd_highlight::{DefaultHighlighter, HighlightState, Highlighter};
 use fastmd_html::{HtmlRenderOptions, HtmlSession, render_to_html_with_options};
 use fastmd_term::{TermDocument, TermTheme, render_to_ansi};
@@ -116,10 +116,13 @@ fn run_render(args: &[String]) {
     let mut windows_paths = false;
     let mut autolink_boundaries = false;
     let mut leading_whitespace = false;
+    let mut leading_whitespace_indent = 0usize;
     let mut directives: Vec<String> = Vec::new();
     let mut code_meta = false;
     let mut escape_html = false;
     let mut skip_html = false;
+    let mut tex_delims = false;
+    let mut disable_gfm_tagfilter = false;
 
     let mut i = 0;
     while i < args.len() {
@@ -142,9 +145,15 @@ fn run_render(args: &[String]) {
             "--windows-paths" => windows_paths = true,
             "--autolink-boundaries" => autolink_boundaries = true,
             "--leading-whitespace" => leading_whitespace = true,
+            "--leading-whitespace-indent" if i + 1 < args.len() => {
+                i += 1;
+                leading_whitespace_indent = args[i].parse().unwrap_or(0);
+            }
             "--code-meta" => code_meta = true,
             "--escape-html" => escape_html = true,
             "--skip-html" => skip_html = true,
+            "--tex-delims" => tex_delims = true,
+            "--disable-gfm-tagfilter" => disable_gfm_tagfilter = true,
             "--directives" if i + 1 < args.len() => {
                 i += 1;
                 directives = args[i]
@@ -177,6 +186,18 @@ fn run_render(args: &[String]) {
     if block_external_images {
         opts.image_policy = ImagePolicy::BlockExternal;
     }
+    if mathml {
+        opts.extensions |= Extensions::MATH_DOLLAR;
+    }
+    if gfm_footnotes {
+        opts.extensions |= Extensions::FOOTNOTES;
+    }
+    if tex_delims {
+        opts.extensions |= Extensions::MATH_LATEX_DELIMS;
+    }
+    if disable_gfm_tagfilter {
+        opts.extensions.remove(Extensions::DISALLOWED_RAW_HTML);
+    }
     opts.require_closed_math = require_closed_math;
     opts.source_positions = source_positions;
     opts.cjk_friendly = cjk_friendly;
@@ -184,6 +205,7 @@ fn run_render(args: &[String]) {
     opts.windows_paths = windows_paths;
     opts.autolink_boundaries = autolink_boundaries;
     opts.leading_whitespace = leading_whitespace;
+    opts.leading_whitespace_indent = leading_whitespace_indent;
     opts.directives = directives;
 
     if mode_html {

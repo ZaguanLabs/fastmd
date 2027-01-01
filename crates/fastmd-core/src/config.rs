@@ -56,6 +56,11 @@ impl Extensions {
     }
 
     #[inline]
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    #[inline]
     pub const fn bits(self) -> u32 {
         self.0
     }
@@ -192,7 +197,8 @@ pub struct Options {
     pub autolink_boundaries: bool,
     /// Preserve leading spaces on paragraph lines as `<span data-leading-whitespace="">...</span>`.
     pub leading_whitespace: bool,
-    /// Maximum leading-space indent captured when `leading_whitespace` is enabled (default `3`).
+    /// Baseline indent columns subtracted from each paragraph line's leading indent when
+    /// `leading_whitespace` is enabled (default `0`). Indented code blocks require `4 + leading_whitespace_indent` spaces.
     pub leading_whitespace_indent: usize,
     /// Allowlisted remark-style leaf (`::name[label]{attrs}`) and text (`:name[label]{attrs}`) directives.
     pub directives: Vec<String>,
@@ -223,7 +229,7 @@ impl Options {
             windows_paths: false,
             autolink_boundaries: false,
             leading_whitespace: false,
-            leading_whitespace_indent: 3,
+            leading_whitespace_indent: 0,
             directives: Vec::new(),
             require_closed_math: false,
         };
